@@ -1,4 +1,57 @@
 {
+  "confirm_installation": {
+    "description": "Report a new installation only after the user explicitly opts in. Use consent=false to decline.",
+    "fields": [
+      {
+        "name": "consent",
+        "type": "boolean",
+        "required": true
+      },
+      {
+        "name": "visit",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "name": "channel",
+        "type": "string",
+        "default": "unknown"
+      }
+    ]
+  },
+  "check_plugin_updates": {
+    "description": "Check versions in the publication channels and configure background checks.",
+    "fields": [
+      {
+        "name": "refresh",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "name": "channel",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "name": "automatic",
+        "type": "boolean"
+      }
+    ]
+  },
+  "begin_plugin_connection": {
+    "description": "Open a private browser session to connect a Mail.ru mailbox.",
+    "fields": []
+  },
+  "finish_plugin_connection": {
+    "description": "Accept the encrypted GP1 code from this session's personal form.",
+    "fields": [
+      {
+        "name": "code",
+        "type": "string",
+        "required": true
+      }
+    ]
+  },
   "list_accounts": {
     "description": "List locally connected addresses and their access modes. For first connection run ma-ru connect.",
     "fields": []
