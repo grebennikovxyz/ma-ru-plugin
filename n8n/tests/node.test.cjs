@@ -30,7 +30,8 @@ test('n8n package registers its node, credentials and all operations', () => {
   assert.equal(require('../' + pkg.n8n.nodes[0]).MaRu, MaRu);
   assert.equal(require('../' + pkg.n8n.credentials[0]).MaRuApi, MaRuApi);
   assert.equal(new MaRuApi().properties[1].typeOptions.password, true);
-  assert.equal(new Set(node.description.properties[0].options.map((o) => o.value)).size, 41);
+  const operations = node.description.properties[0].options.map((o) => o.value).sort();
+  assert.deepEqual(operations, Object.keys(require('../nodes/MaRu/catalog.json')).sort());
 });
 test('poll keeps receipt and never auto-acknowledges', async () => {
   const ctx = context(
