@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { MaRu } = require('../dist/nodes/MaRu/MaRu.node.js');
+const { MaRu, callGateway } = require('../dist/nodes/MaRu/MaRu.node.js');
 const { MaRuApi } = require('../dist/credentials/MaRuApi.credentials.js');
 const node = new MaRu();
 function context(items, toolReply, url = 'https://gateway.example/mcp', tolerate = false) {
@@ -95,6 +95,16 @@ test('structured list results retain their array shape', async () => {
   });
   const [items] = await node.execute.call(ctx);
   assert.deepEqual(items[0].json.result, folders);
+});
+
+test('sender lists and batched conversations retain all results including an empty list', async () => {
+  const senders = [{ email: 'a@example.org', can_send: false }];
+  const structured = context([], { structuredContent: { result: senders } });
+  assert.deepEqual(await callGateway.call(structured, 'list_sending_addresses', {}), senders);
+  const threads = [{ messages: [{ subject: 'A' }] }, { messages: [{ subject: 'B' }] }];
+  const replies = context([], { content: threads.map(t => ({ type: 'text', text: JSON.stringify(t) })) });
+  assert.deepEqual(await callGateway.call(replies, 'read_threads', { refs: [] }), threads);
+  assert.deepEqual(await callGateway.call(context([], { content: [] }), 'list_sending_addresses', {}), []);
 });
 
 test('cleanup retains server retention unless the owner supplies days', async () => {

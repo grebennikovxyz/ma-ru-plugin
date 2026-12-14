@@ -159,7 +159,10 @@ export async function callGateway(
   if (result.isError)
     throw new Error(result.content?.[0]?.text || 'Ma-Ru rejected the operation');
   // FastMCP returns separate text blocks for list results, including empty and singleton lists.
-  const list = ['list_folders', 'read_messages', 'modify_messages', 'list_outbox'].includes(tool);
+  const list = [
+    'list_folders', 'list_sending_addresses', 'read_messages',
+    'read_threads', 'modify_messages', 'list_outbox',
+  ].includes(tool);
   const parts = () =>
     (result.content || []).map((part) =>
       part.type === 'text' && part.text ? JSON.parse(part.text) : part,
