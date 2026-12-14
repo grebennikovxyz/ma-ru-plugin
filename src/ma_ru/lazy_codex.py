@@ -8,11 +8,12 @@ import shutil
 import signal
 import tempfile
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .accounts import Problem
-from .lazy_store import window
+from .lazy_store import window_budget
 
 RESULT = {
     "type": "object",
@@ -196,7 +197,13 @@ class Proxy:
 
     async def write(self, message):
         if self.ws:
-            await self.ws.send(json.dumps(message))
+            from websockets.exceptions import WebSocketException
+
+            try:
+                await self.ws.send(json.dumps(message))
+            except WebSocketException as exc:
+                self.invalidate()
+                raise Problem("Связь с рабочим Codex прервана.") from exc
         else:
             self.proc.stdin.write(json.dumps(message).encode() + b"\n")
             await self.proc.stdin.drain()
@@ -322,16 +329,18 @@ class Proxy:
             and time.monotonic() - self.sample_at < 15
         )
 
-    async def classify(self, model, item):
+    @asynccontextmanager
+    async def slot(self):
         generation = self.generation
         while self.allowed() and self.generation == generation:
             if self.issued < self.width:
                 self.issued += 1
                 self.in_flight += 1
                 try:
-                    return await classify(model, item, owner=self.window_key[0])
+                    yield
                 finally:
                     self.in_flight -= 1
+                return
             await asyncio.sleep(0.1)
         raise Problem("Классификация приостановлена.")
 
@@ -343,11 +352,7 @@ def capacity(data, weekly, now):
         or data.get("rateLimits")
         or {}
     )
-    if (
-        not owner
-        or quota.get("limitId") not in (None, "codex")
-        or data.get("ordinaryUsageAllowed") is False
-    ):
+    if not owner or quota.get("limitId") not in (None, "codex"):
         return 0
     short = quota.get("primary") or {}
     week = quota.get("secondary") or {}
@@ -359,18 +364,17 @@ def capacity(data, weekly, now):
         return 0
     if not (
         0 <= used <= 100
-        and 0 <= wu < 100
+        and 0 <= wu <= 100
         and 15 < reset - now < 3600
         and wr > now
         and 0 < (short.get("windowDurationMins") or 0) < 1440
         and week.get("windowDurationMins") == 10080
     ):
         return 0
-    initial, week_reset, week_start = window(owner, reset, 100 - used, wr, wu)
-    margin = 100 - used - math.ceil(initial / 10)
-    weekly_left = min(100 - wu, weekly - (wu - week_start))
-    if week_reset != wr or wu < week_start or weekly_left <= 0 or margin <= 1:
+    budget = window_budget(owner, reset, 100 - used, wr, wu, weekly)
+    if budget is None or data.get("ordinaryUsageAllowed") is False:
         return 0
+    margin, weekly_left = budget
     return 1 if margin < 5 or weekly_left < 1 or reset - now < 90 else 3
 
 

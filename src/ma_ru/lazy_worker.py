@@ -1,6 +1,8 @@
 """Dispatch claims in arrival order. Only the move journal can initiate an IMAP mutation."""
 
 import asyncio
+from collections import defaultdict
+from contextlib import nullcontext
 
 from filelock import Timeout
 
@@ -63,7 +65,17 @@ def collect(email, rules, guard):
                     )
 
 
-def preview(email, rules, limit=8, *, classify=None):
+def recheck(client, acc, rules, ref, history, item):
+    """Only reuse a previously read body if it is still safe to disclose."""
+    current = lazy_mail.inspect(client, acc, rules, ref, history, with_text=False)
+    if current.action in ("keep", "stale"):
+        return current
+    if current.mid != item.mid:
+        return lazy_mail.Decision("stale", "Изменилась идентичность письма")
+    return item if current.action == "classify" else current
+
+
+def preview(email, rules, limit=8, *, classify=None, prepare_model=None):
     acc = accounts.current(email)
     with mailbox(acc) as client:
         candidates = sorted(
@@ -79,7 +91,12 @@ def preview(email, rules, limit=8, *, classify=None):
             ref = mail.Ref(account=email, folder=folder, validity=validity, uid=uid)
             item = lazy_mail.inspect(client, acc, rules, ref, history)
             if item.action == "classify" and classify:
-                item.action, item.reason = lazy_codex.verdicts(classify(item), 1)[0]
+                if prepare_model:
+                    prepare_model()
+                acc = accounts.current(email)
+                item = recheck(client, acc, rules, ref, history, item)
+                if item.action == "classify":
+                    item.action, item.reason = lazy_codex.verdicts(classify(item), 1)[0]
             result.append(
                 {
                     "ref": ref.model_dump(),
@@ -95,6 +112,49 @@ def prepare(row, rules, history):
     acc = accounts.current(row["account"], "organize")
     with mailbox(acc) as client:
         return lazy_mail.inspect(client, acc, rules, reference(row), history)
+
+
+def eligible_batch(batch, allowed):
+    """Read-only. Cancelling asyncio.to_thread cannot stop the IMAP calls."""
+    groups = defaultdict(list)
+    withheld = {}
+    for entry in batch:
+        row = entry[0]
+        groups[row["account"], row["folder"], row["validity"]].append(entry)
+    for (email, _, _), entries in groups.items():
+        acc = accounts.current(email, "organize")
+        pending = {}
+        with mailbox(acc) as client:
+            for row, rules, history, item in entries:
+                if not allowed():
+                    return [], {}
+                current = recheck(client, acc, rules, reference(row), history, item)
+                if current.action == "classify":
+                    pending[row["uid"]] = row, item
+                else:
+                    withheld[row["id"]] = current
+            if pending and allowed():
+                # Other headers and Sent updates can take time. Fetch all
+                # surviving flags in a single request immediately before use.
+                mail.checked_folder(client, reference(entries[0][0]), acc)
+                flags = client.get_flags(list(pending))
+                for uid, (row, item) in pending.items():
+                    if lazy_mail.protected_flags(flags.get(uid)):
+                        withheld[row["id"]] = lazy_mail.Decision(
+                            "keep", "Состояние письма изменилось", item.subject
+                        )
+
+    ready = [entry for entry in batch if entry[0]["id"] not in withheld]
+    # Access may have been revoked while checking a later item in the batch.
+    policies = lazy_store.policies()
+    for row, rules, history, _ in ready:
+        email = row["account"]
+        if policies.get(email) != rules:
+            raise Problem("Правила изменились.")
+        accounts.current(email, "organize")
+        folders.allow(email, row["folder"])
+        folders.allow(email, history.folder)
+    return ready, withheld
 
 
 def apply(row, rules, history, item, action, reason, guard, *, confirmed_dest=None):
@@ -163,12 +223,7 @@ def apply(row, rules, history, item, action, reason, guard, *, confirmed_dest=No
             return
         mail.checked_folder(client, ref, acc, write=True)
         flags = client.get_flags([ref.uid]).get(ref.uid)
-        if flags is None or {v.lower() for v in flags} & {
-            rb"\seen",
-            rb"\answered",
-            rb"\deleted",
-            rb"\flagged",
-        }:
+        if lazy_mail.protected_flags(flags):
             lazy_store.finish_item(
                 key, "keep", "Состояние письма изменилось", item.subject
             )
@@ -180,7 +235,16 @@ def apply(row, rules, history, item, action, reason, guard, *, confirmed_dest=No
         if not guard():
             lazy_store.finish_item(key, "pending", "Работа приостановлена")
             return
-        reply = removal.move_uids(client, [ref.uid], dest)
+
+        def before_delete(*, expunge=False):
+            # UIDPLUS issues COPY, STORE and UID EXPUNGE separately. Never
+            # change the selected mailbox here, including on the rollback path.
+            accounts.current(acc.email, "organize")
+            flags = client.get_flags([ref.uid]).get(ref.uid)
+            if lazy_mail.protected_flags(flags, expunge=expunge) or not guard():
+                raise Problem("Перемещение прервано. Проверьте обе папки.")
+
+        reply = removal.move_uids(client, [ref.uid], dest, before_delete=before_delete)
         removal.record_move(acc.email, dest, 1, reply)
         lazy_store.finish_item(key, action, reason, item.subject)
 
@@ -253,6 +317,7 @@ async def run(
     *,
     guard=lambda: True,
     width=lambda: 3,
+    model_slot=nullcontext,
     max_messages=None,
     token_budget=None,
 ):
@@ -279,6 +344,23 @@ async def run(
 
         budget_exhausted = False
         histories = {email: lazy_mail.History() for email in policies}
+
+        async def submit(batch):
+            # Model discovery and quota waits can outlast the original flag
+            # snapshot. Recheck AFTER these waits, then number only safe inputs.
+            async with model_slot():
+                ready, withheld = await asyncio.to_thread(
+                    eligible_batch, batch, allowed
+                )
+                if not allowed():
+                    return [], []
+                result = (
+                    await classify([entry[3] for entry in ready]) if ready else None
+                )
+                for key, item in withheld.items():
+                    state = "uncertain" if item.action == "review" else item.action
+                    lazy_store.finish_item(key, state, item.reason, item.subject)
+                return ready, lazy_codex.verdicts(result, len(ready))
 
         async def consume(slot):
             nonlocal issued, remaining, reason, stop, budget_exhausted
@@ -340,13 +422,13 @@ async def run(
                         reason = "Правила изменились"
                         stop = True
                         return
-                    task = asyncio.create_task(classify([entry[3] for entry in batch]))
+                    task = asyncio.create_task(submit(batch))
                     try:
                         while not task.done():
                             if not allowed():
                                 return
                             await asyncio.wait([task], timeout=0.25)
-                        decisions = lazy_codex.verdicts(await task, len(batch))
+                        batch, decisions = await task
                     finally:
                         if not task.done():
                             task.cancel()
@@ -462,9 +544,12 @@ async def watch(socket=None, *, once=False):
                         try:
                             report = await run(
                                 policies,
-                                lambda item, model=model: proxy.classify(model, item),
+                                lambda items, model=model: lazy_codex.classify(
+                                    model, items, owner=proxy.window_key[0]
+                                ),
                                 guard=guard,
                                 width=lambda: proxy.width,
+                                model_slot=proxy.slot,
                             )
                             if guard() and (
                                 report["reason"] == "Очередь исчерпана"

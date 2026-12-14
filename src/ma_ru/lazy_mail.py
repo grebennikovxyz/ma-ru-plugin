@@ -53,13 +53,12 @@ def contacts(msg, names):
 
 
 def identifiers(msg):
-    return set(
-        IDS.findall(
-            " ".join(
-                str(msg.get(k, "")) for k in ("Message-ID", "In-Reply-To", "References")
-            )
-        )
-    )
+    return {
+        identifier
+        for name in ("Message-ID", "In-Reply-To", "References")
+        for value in msg.get_all(name, [])
+        for identifier in IDS.findall(str(value))
+    }
 
 
 def stamp(row):
@@ -104,7 +103,11 @@ class History:
         self.complete = False
         if not rules.sent:
             return
-        folder = mail.special(client, "sent")
+        # A name guessed by IMAPClient, or the first of two Sent folders, cannot
+        # establish that we have checked the owner's history.
+        folder = folders.verified_role(client, "sent")
+        if not folder:
+            return
         folders.allow(account.email, folder, client)
         box = client.select_folder(folder, readonly=True)
         validity, ceiling = box[b"UIDVALIDITY"], box[b"UIDNEXT"]
@@ -201,7 +204,9 @@ def inventory(client, account, rules, limit=None):
             if start:
                 criteria += ["SINCE", start]
             count = 0
-            for chunk in batched(mail.uid_pages(client, box[b"UIDNEXT"], criteria), 1000):
+            for chunk in batched(
+                mail.uid_pages(client, box[b"UIDNEXT"], criteria), 1000
+            ):
                 rows = client.fetch(list(chunk), ["INTERNALDATE"])
                 pairs = [(uid, stamp(row)) for uid, row in rows.items()]
                 count += len(pairs)
@@ -235,6 +240,16 @@ class NewsletterText(VisibleText):
             self.incomplete = True
 
 
+def protected_flags(flags, *, expunge=False):
+    if flags is None:
+        return True
+    current = {flag.lower() for flag in flags}
+    return (
+        bool(current & {rb"\seen", rb"\flagged", rb"\answered"})
+        or (rb"\deleted" in current) != expunge
+    )
+
+
 def inspect(client, account, rules, ref, history, *, with_text=True):
     if ref.folder not in permitted_sources(client, account.email, rules.folders):
         return Decision("keep", "Папка исключена из разбора")
@@ -245,16 +260,17 @@ def inspect(client, account, rules, ref, history, *, with_text=True):
     if not entry:
         return Decision("stale", "Письмо перемещено")
     _, row, msg = entry
-    subject = " ".join(str(msg.get("Subject", "")).split())[:400]
+    subjects = msg.get_all("Subject", [])
+    full_subject = " ".join(str(subjects[0]).split()) if subjects else ""
+    subject = full_subject[:400]
     mid = str(msg.get("Message-ID", "")).strip()
 
     def choice(action, reason, text=""):
         return Decision(action, reason, subject, text, mid)
 
-    flags = {v.lower() for v in row[b"FLAGS"]}
-    if flags & {rb"\seen", rb"\flagged", rb"\deleted", rb"\answered"} or row[
-        b"INTERNALDATE"
-    ].date() >= years_ago(1):
+    if protected_flags(row.get(b"FLAGS")) or row[b"INTERNALDATE"].date() >= years_ago(
+        1
+    ):
         return choice("keep", "Прочитано, отмечено, получило ответ или моложе порога")
     try:
         participants = contacts(msg, ("From", "To", "Cc", "Reply-To", "Bcc"))
@@ -263,7 +279,11 @@ def inspect(client, account, rules, ref, history, *, with_text=True):
         return choice("keep", "Не удалось надёжно определить корреспондента")
     if participants.intersection(rules.protected):
         return choice("keep", "Защищённый корреспондент")
-    if not IDS.fullmatch(mid) or len(senders) != 1:
+    if (
+        not IDS.fullmatch(mid)
+        or len(msg.get_all("Message-ID", [])) != 1
+        or len(senders) != 1
+    ):
         return choice("keep", "Недостаточно данных для проверки личной переписки")
     protection = history.protection(client, account, rules, participants, msg)
     if protection:
@@ -273,8 +293,13 @@ def inspect(client, account, rules, ref, history, *, with_text=True):
         return choice("review", "Отправитель требует согласования")
     if not (msg.get("List-ID") or msg.get("List-Unsubscribe")):
         return choice("review", "У письма нет признака рассылки")
-    if IMPORTANT.search(subject):
-        return choice("review", "В теме есть сведения, требующие внимания: " + subject)
+    if len(subjects) > 1:
+        return choice("review", "В письме несколько заголовков темы")
+    if match := IMPORTANT.search(full_subject):
+        excerpt = full_subject[max(0, match.start() - 24) : match.end() + 85]
+        return choice("review", "В теме есть сведения, требующие внимания: " + excerpt)
+    if subject != full_subject:
+        return choice("review", "Длинную тему нельзя полностью передать на проверку")
     if row[b"RFC822.SIZE"] > MAX_BYTES:
         return choice("review", "Письмо превышает размер полного анализа")
     if not with_text:
@@ -301,6 +326,8 @@ def inspect(client, account, rules, ref, history, *, with_text=True):
             parser = NewsletterText()
             parser.feed(value)
             parser.close()
+            if parser.hidden:
+                return choice("review", "Часть HTML-содержимого не удалось проверить")
             if parser.incomplete:
                 return choice(
                     "review",
