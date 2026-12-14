@@ -109,12 +109,13 @@ def test_legacy_fingerprint_stays_stable(env):
 
 
 def test_retry_old_edit_does_not_stop_new_send(env):
-    acc, _ = env
+    acc, box = env
     original = enqueue(acc)["job_id"]
     updated = server.edit_queued_email(acc.email, original, text="fixed")
     job = asyncio.run(server.send_draft(mail.Ref(**updated["ref"]), consent()))
     assert server.edit_queued_email(acc.email, original, text="fixed") == updated
     assert record(job["job_id"])["state"] == "queued"
+    assert len(box.data["Drafts"]) == 1
 
 
 def test_forget_only_stopped_copy_preserves_request_id(env):
@@ -127,6 +128,10 @@ def test_forget_only_stopped_copy_preserves_request_id(env):
     assert record(job)["mime"]
     with pytest.raises(accounts.Problem):
         delivery.forget_stopped_copy("other@example.org", job)
+    with delivery.worker_lock(job, prefix="edit") as owner:
+        assert owner
+        with pytest.raises(accounts.Problem):
+            delivery.forget_stopped_copy(acc.email, job)
     for _ in range(2):
         assert delivery.forget_stopped_copy(acc.email, job)["state"] == "stopped"
     assert record(job)["mime"] is None
@@ -250,7 +255,7 @@ def test_copy_fallback_restores_only_new_deleted_flags_when_cancelled(env):
 
     with pytest.raises(accounts.Problem):
         removal.move_uids(box, ids, "Trash", before_delete=gate)
-    assert seen == [False, True]
+    assert seen == [False, False, True]  # COPY, STORE, UID EXPUNGE
     assert box.get_flags(ids) == {1: (rb"\Deleted",), 2: ()}
     assert len(box.data["INBOX"]) == 2
 

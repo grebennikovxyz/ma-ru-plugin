@@ -217,9 +217,8 @@ def test_v030_smtp_receipts_survive_upgrade_without_queueing(env):
     key = uuid4()
     # Existing receipts predate reply-all and selective forwarding fields.
     digest = hashlib.sha256(
-        letter.model_dump_json(
-            exclude={"reply_all", "forward_inline", "forward_attachments"}
-        ).encode()
+        b'{"to":["buyer@example.org"],"cc":[],"bcc":[],"subject":"Order","text":"One",'
+        b'"attachments":[],"reply_to_message":null,"forward_message":null}'
     ).hexdigest()
     result = {
         "message_id": "<legacy@example.org>",
@@ -230,6 +229,48 @@ def test_v030_smtp_receipts_survive_upgrade_without_queueing(env):
         db.execute(
             "INSERT INTO sends VALUES(?,?,?,?,?)",
             (acc.email, str(key), digest, result["message_id"], json.dumps(result)),
+        )
+    ctx = consent()
+    assert (
+        asyncio.run(server.send_email(acc.email, key, letter, ctx))["result"] == result
+    )
+    assert not server.list_outbox(acc.email)
+    ctx.elicit.assert_not_called()
+
+
+@pytest.mark.parametrize("reply", [True, False])
+def test_v050_optional_fields_keep_existing_receipts(env, reply):
+    import hashlib
+
+    acc, box = env
+    ref = mail.Ref(account=acc.email, folder="INBOX", validity=50, uid=box.add())
+    legacy = (
+        b'{"to":[],"cc":[],"bcc":[],"subject":"Re","text":"One","attachments":[],'
+        b'"reply_to_message":{"account":"qa@example.org","folder":"INBOX","validity":50,"uid":1},'
+        b'"forward_message":null,"reply_all":true,"forward_inline":false,"forward_attachments":null}'
+        if reply
+        else b'{"to":["peer@example.org"],"cc":[],"bcc":[],"subject":"Re","text":"One","attachments":[],'
+        b'"reply_to_message":null,"forward_message":{"account":"qa@example.org","folder":"INBOX","validity":50,"uid":1},'
+        b'"reply_all":false,"forward_inline":true,"forward_attachments":[1]}'
+    )
+    letter = outbox.Letter.model_validate_json(legacy)
+    assert ref in (letter.reply_to_message, letter.forward_message)
+    key = uuid4()
+    result = {
+        "message_id": "<existing@example.org>",
+        "accepted": ["user@example.org" if reply else "peer@example.org"],
+        "refused": [],
+    }
+    with accounts.database() as db:
+        db.execute(
+            "INSERT INTO sends VALUES(?,?,?,?,?)",
+            (
+                acc.email,
+                str(key),
+                hashlib.sha256(legacy).hexdigest(),
+                result["message_id"],
+                json.dumps(result),
+            ),
         )
     ctx = consent()
     assert (

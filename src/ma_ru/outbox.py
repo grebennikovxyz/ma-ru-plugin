@@ -8,13 +8,14 @@ from email import policy
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from imaplib import IMAP4
+from itertools import batched
 from typing import Annotated
 
 from filelock import FileLock, Timeout
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import accounts, mail
-from .accounts import Problem, address, database
+from .accounts import Problem, address, database, profiles
 from .folders import allow
 from .mail import Filter, Ref, Short, raw_message, reply_source, search_folder, special
 from .transport import outgoing
@@ -40,63 +41,94 @@ class Letter(BaseModel):
     reply_to_message: Ref | None = None
     forward_message: Ref | None = None
     reply_all: bool = False
+    forward_messages: list[Ref] = Field(default_factory=list, max_length=10)
     forward_inline: bool = False
-    forward_attachments: list[Annotated[int, Field(ge=1)]] | None = Field(
+    forward_attachments: list[Annotated[int, Field(ge=1, strict=True)]] | None = Field(
         default=None, max_length=100
     )
 
+    def sources(self):
+        return [
+            s
+            for s in (
+                self.reply_to_message,
+                self.forward_message,
+                *self.forward_messages,
+            )
+            if s
+        ]
+
     def fingerprint(self):
-        # Preserve existing SMTP and draft receipts after adding optional features.
-        if (
-            not self.reply_all
-            and not self.forward_inline
-            and self.forward_attachments is None
-        ):
-            return self.model_dump_json(
-                exclude={"reply_all", "forward_inline", "forward_attachments"}
-            ).encode()
-        return self.model_dump_json().encode()
+        # Ma-Ru before 0.5 omitted all the optional forwarding/reply fields.
+        # In 0.5, selecting any option included the others, even at defaults.
+        omit = set()
+        if not self.forward_messages:
+            omit.add("forward_messages")
+            if (
+                not self.reply_all
+                and not self.forward_inline
+                and self.forward_attachments is None
+            ):
+                omit.update({"reply_all", "forward_inline", "forward_attachments"})
+        return self.model_dump_json(exclude=omit).encode()
+
+
+def new_message_id(account):
+    return make_msgid(domain=account.email.split("@")[1])
+
+
+def header_addresses(msg, name):
+    fields = msg.get_all(name, [])
+    if any(field.defects for field in fields):
+        raise Problem(f"Проверьте адреса в поле {name}.")
+    return [address(a.addr_spec) for field in fields for a in field.addresses]
 
 
 def reply_addresses(original):
-    header = original.get("Reply-To") or original.get("From")
-    if not header or header.defects or not header.addresses:
+    name = "Reply-To" if original.get("Reply-To") else "From"
+    values = header_addresses(original, name)
+    if len(original.get_all(name, [])) != 1 or not values:
         raise Problem("Проверьте адрес получателя ответа в исходном письме.")
-    return [address(a.addr_spec) for a in header.addresses]
+    return values
 
 
 def reply_all_addresses(original):
-    seen = {p["email"].lower() for p in accounts.profiles()}
+    seen = {entry["email"].lower() for entry in profiles()}
 
-    def collect(items):
-        unique = []
-        for item in items:
-            addr = address(item)
-            if addr.lower() not in seen:
-                seen.add(addr.lower())
-                unique.append(addr)
-        return unique
+    def unique(values):
+        result = []
+        for item in values:
+            if item.lower() not in seen:
+                result.append(item)
+                seen.add(item.lower())
+        return result
 
-    primary = collect(reply_addresses(original))
-    copies = []
-    for key in ("To", "Cc"):
-        for header in original.get_all(key, []):
-            if header.defects:
-                raise Problem("Проверьте адреса для ответа всем.")
-            copies.extend(collect(a.addr_spec for a in header.addresses))
-    if not primary and copies:
-        primary.append(copies.pop(0))
-    if not primary or len(primary) + len(copies) > 100:
-        raise Problem("Проверьте список адресатов для ответа всем.")
-    return primary, copies
+    to = unique(reply_addresses(original))
+    cc = unique(header_addresses(original, "To") + header_addresses(original, "Cc"))
+    if not to and cc:
+        to.append(cc.pop(0))
+    if not to:
+        raise Problem("В письме нет других видимых адресатов для ответа.")
+    if len(to) + len(cc) > 100:
+        raise Problem("Выберите не более 100 адресатов для ответа.")
+    return to, cc
 
 
-def forward(msg, account, client, letter):
-    from .routing import VisibleText, attachment_name
-
-    original = raw_message(client, letter.forward_message, account)
-    # Also strip routing and blind-copy headers from nested attached messages.
-    for node in original.walk():
+def strip_private_headers(original):
+    # Also strip private delivery headers from nested .eml messages.
+    for part in original.walk():
+        # An opaque EML or a transfer-encoded message/rfc822 can hide an entire
+        # second set of headers from the MIME parser, including blind recipients.
+        if part.get_content_type() in {"message/rfc822", "message/global"}:
+            encoding = (
+                str(part.get("Content-Transfer-Encoding", "7bit")).strip().lower()
+            )
+            if not part.is_multipart() or encoding not in {"7bit", "8bit", "binary"}:
+                raise Problem(
+                    "Не удалось проверить служебные заголовки вложенного письма."
+                )
+        elif (part.get_filename() or "").lower().endswith(".eml"):
+            raise Problem("Не удалось проверить служебные заголовки файла EML.")
         for header in (
             "Bcc",
             "Resent-Bcc",
@@ -108,54 +140,69 @@ def forward(msg, account, client, letter):
             "Envelope-To",
             "X-Envelope-To",
         ):
-            del node[header]
-    if not letter.forward_inline:
-        msg.add_attachment(original, filename="forwarded.eml")
-        return
+            del part[header]
+
+
+def forward_inline(msg, original, letter):
+    from .routing import VisibleText, attachment_name
+
     content, mime = mail.body(original)
     if mime == "text/html":
-        parser = VisibleText()
-        parser.feed(content)
-        parser.close()
-        content = " ".join(parser.text)
-    metadata = [
-        f"{key}: " + " ".join(str(original[key]).split())
-        for key in ("From", "Date", "Subject")
-        if original.get(key)
+        content = VisibleText.extract(content)
+    headers = [
+        f"{name}: " + " ".join(str(original[name]).split())
+        for name in ("From", "Date", "Subject")
+        if original.get(name)
     ]
     msg.set_content(
         "\n".join(
-            [letter.text, "", "----- Пересланное письмо -----", *metadata, "", content]
+            [letter.text, "", "----- Пересланное письмо -----", *headers, "", content]
         )
     )
-    parts = list(mail.parts(original))
+    # The exposed part numbers may contain gaps where inline images were hidden.
+    parts = dict(mail.numbered_parts(original))
     for index in dict.fromkeys(letter.forward_attachments or []):
-        if not 1 <= index <= len(parts):
+        if index not in parts:
             raise Problem("Вложение для пересылки не найдено.")
-        part = parts[index - 1]
-        if part.get_content_type() == "message/rfc822":
-            msg.add_attachment(part.get_payload(0), filename=attachment_name(part))
-        else:
-            msg.add_attachment(
-                mail.attachment_content(part),
-                maintype=part.get_content_maintype(),
-                subtype=part.get_content_subtype(),
-                filename=attachment_name(part),
-            )
+        part = parts[index]
+        strip_private_headers(part)
+        filename = attachment_name(part)
+        if part.get_content_type() == "message/rfc822" and part.is_multipart():
+            msg.add_attachment(part.get_payload(0), filename=filename)
+            continue
+        if part.get_content_maintype() in ("message", "multipart") or not re.fullmatch(
+            r"[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+", part.get_content_type()
+        ):
+            raise Problem("Проверьте MIME-тип пересылаемого вложения.")
+        msg.add_attachment(
+            mail.attachment_content(part),
+            maintype=part.get_content_maintype(),
+            subtype=part.get_content_subtype(),
+            filename=filename,
+        )
 
 
 def build(client, account, letter, *, original=None):
-    if letter.reply_to_message and letter.forward_message:
+    forwards = (
+        [letter.forward_message] if letter.forward_message else letter.forward_messages
+    )
+    if letter.reply_to_message and forwards:
         raise Problem("Выберите ответ или пересылку.")
-    if letter.reply_all and (
-        not letter.reply_to_message or letter.to or letter.cc or letter.bcc
-    ):
-        raise Problem("Для ответа всем укажите исходное письмо без ручных адресатов.")
+    if letter.forward_message and letter.forward_messages:
+        raise Problem("Выберите одно письмо или список пересылки.")
     if (letter.forward_inline and not letter.forward_message) or (
         letter.forward_attachments is not None and not letter.forward_inline
     ):
         raise Problem(
-            "Для выбора вложений укажите исходное письмо и пересылку в тексте."
+            "Для выбора вложений укажите одно исходное письмо и пересылку в тексте."
+        )
+    if len({ref.model_dump_json() for ref in forwards}) != len(forwards):
+        raise Problem("Одно письмо указано для пересылки несколько раз.")
+    if letter.reply_all and (
+        not letter.reply_to_message or letter.to or letter.cc or letter.bcc
+    ):
+        raise Problem(
+            "Для ответа всем выберите исходное письмо без ручного списка адресатов."
         )
     msg = EmailMessage(policy=policy.SMTP)
     msg["From"] = account.email
@@ -164,7 +211,7 @@ def build(client, account, letter, *, original=None):
             msg[header] = ", ".join(address(item) for item in entries)
     msg["Subject"] = letter.subject
     msg["Date"] = formatdate(localtime=True)
-    msg["Message-ID"] = make_msgid(domain=account.email.split("@")[1])
+    msg["Message-ID"] = new_message_id(account)
     if letter.reply_to_message:
         if original is None:
             original = reply_source(client, letter.reply_to_message, account)
@@ -182,8 +229,18 @@ def build(client, account, letter, *, original=None):
         msg["In-Reply-To"] = parent
         msg["References"] = " ".join([*refs[-20:], parent])
     msg.set_content(letter.text)
-    if letter.forward_message:
-        forward(msg, account, client, letter)
+    size = 0
+    for index, ref in enumerate(forwards, 1):
+        original = raw_message(client, ref, account)
+        if letter.forward_inline:
+            forward_inline(msg, original, letter)
+            break
+        strip_private_headers(original)
+        size += len(original.as_bytes())
+        if size > 25 * 1024 * 1024:
+            raise Problem("Исходящее письмо превышает 25 МиБ.")
+        filename = "forwarded.eml" if len(forwards) == 1 else f"forwarded-{index}.eml"
+        msg.add_attachment(original, filename=filename)
     for att in letter.attachments:
         if not re.fullmatch(r"[\w.+-]+/[\w.+-]+", att.mime) or any(
             c in att.name for c in "\\/"
@@ -205,15 +262,35 @@ def build(client, account, letter, *, original=None):
 
 
 def draft(client, account, letter, *, original=None):
+    if letter.reply_to_message and original is None:
+        original = reply_source(client, letter.reply_to_message, account)
     msg = build(client, account, letter, original=original)
-    refs = [r for r in (letter.reply_to_message, letter.forward_message) if r]
-    return save_draft(client, account, msg, refs)
+    extra = {}
+    if original is not None:
+        extra = {
+            "original_from": header_addresses(original, "From"),
+            "reply_to": header_addresses(original, "Reply-To"),
+        }
+    return save_draft(client, account, msg, letter.sources()) | extra
 
 
 def save_draft(client, account, msg, sources, protected=False):
     folder = special(client, "drafts")
     allow(account.email, folder, client)
-    reply = client.append(folder, msg.as_bytes(), flags=[r"\Draft", r"\Seen"])
+    raw = msg.as_bytes()
+    if sources or protected:
+        # APPEND may have succeeded even when the client receives no response.
+        with database() as db:
+            db.execute(
+                "INSERT INTO draft_appends VALUES(?,?,?,?,NULL)",
+                (
+                    account.email,
+                    str(msg["Message-ID"]),
+                    hashlib.sha256(raw).hexdigest(),
+                    json.dumps([r.model_dump() for r in sources]),
+                ),
+            )
+    reply = client.append(folder, raw, flags=[r"\Draft", r"\Seen"])
     match = re.search(rb"\bAPPENDUID (\d+) (\d+)", reply or b"", re.IGNORECASE)
     ref = None
     if match:
@@ -233,12 +310,18 @@ def save_draft(client, account, msg, sources, protected=False):
                 ref = Ref(**found["messages"][0]["ref"])
         except (IMAP4.error, OSError, Problem):
             pass
-    return register_draft(account, folder, ref, msg, sources, protected)
+    return registered_draft(account, msg, sources, protected, folder, ref)
 
 
-def register_draft(account, folder, ref, msg, sources, protected):
+def registered_draft(account, msg, sources, protected, folder, ref):
+    from .delivery import preview
+
     if ref:
         with database() as db:
+            db.execute(
+                "UPDATE draft_appends SET ref=?,sources=NULL WHERE email=? AND message_id=?",
+                (ref.model_dump_json(), account.email, str(msg["Message-ID"])),
+            )
             db.execute(
                 "INSERT OR IGNORE INTO observed_uids VALUES(?,?,?,?,?)",
                 (account.email, ref.folder, ref.validity, ref.uid, time.time()),
@@ -258,18 +341,56 @@ def register_draft(account, folder, ref, msg, sources, protected):
             + str(msg["Message-ID"])
         )
     return {
-        "from": str(msg["From"]),
-        **{
-            key.lower(): [
-                a.addr_spec for h in msg.get_all(key, []) for a in h.addresses
-            ]
-            for key in ("To", "Cc", "Bcc")
-        },
-        "subject": str(msg["Subject"]),
+        **preview(msg, sources),
         "folder": folder,
-        "message_id": str(msg["Message-ID"]),
         "ref": ref.model_dump() if ref else None,
     }
+
+
+def bind_interrupted_append(client, account, ref, msg=None):
+    """Bind an unconfirmed APPEND only to the exact bytes we sent."""
+    from .mail import raw_bytes
+
+    key = ref.model_dump_json()
+    with database() as db:
+        if db.execute(
+            """SELECT 1 FROM draft_origins WHERE email=? AND ref=?
+               UNION ALL SELECT 1 FROM revisions WHERE email=? AND folder=? AND validity=? AND uid=? LIMIT 1""",
+            (account.email, key, *revision_key(ref)),
+        ).fetchone():
+            return
+    if msg is None:
+        msg = reply_source(client, ref, account)
+    if len(msg.get_all("Message-ID", [])) > 1:
+        raise Problem("Не удалось однозначно определить Message-ID черновика.")
+    mid = str(msg.get("Message-ID", ""))
+    with database() as db:
+        row = db.execute(
+            "SELECT * FROM draft_appends WHERE email=? AND message_id=?",
+            (account.email, mid),
+        ).fetchone()
+    if not row:
+        return
+    if (
+        row["ref"]
+        or row["sources"] is None
+        or hashlib.sha256(raw_bytes(client, ref, account)).hexdigest() != row["digest"]
+    ):
+        raise Problem(
+            "Сверьте перемещённый или изменённый черновик по Message-ID " + mid
+        )
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        ensure_available(db, ref, mid)
+        if not db.execute(
+            "UPDATE draft_appends SET ref=?,sources=NULL WHERE email=? AND message_id=? AND ref IS NULL",
+            (key, account.email, mid),
+        ).rowcount:
+            raise Problem("Состояние черновика изменилось. Повторите проверку.")
+        db.execute(
+            "INSERT INTO draft_origins VALUES(?,?,?,2)",
+            (account.email, key, row["sources"]),
+        )
 
 
 def envelope(account, msg):
@@ -311,7 +432,7 @@ def submit(account, request, fingerprint, msg):
 
 def submit_digest(account, request, digest, msg, *, before_submit=None):
     request = str(request)
-    message_id = str(msg.get("Message-ID") or make_msgid())
+    message_id = str(msg.get("Message-ID") or new_message_id(account))
     if not msg.get("Message-ID"):
         msg["Message-ID"] = message_id
     recipients = envelope(account, msg)
@@ -351,8 +472,9 @@ def submit_digest(account, request, digest, msg, *, before_submit=None):
             refused = smtp.send_message(
                 msg, from_addr=account.email, to_addrs=recipients
             )
-        except smtplib.SMTPRecipientsRefused as exc:
-            refused = exc.recipients
+        except smtplib.SMTPRecipientsRefused:
+            # A 421 during RCPT may list only one address. DATA was never sent.
+            refused = recipients
         except (
             smtplib.SMTPSenderRefused,
             smtplib.SMTPDataError,
@@ -378,6 +500,8 @@ def submit_digest(account, request, digest, msg, *, before_submit=None):
             "accepted": [r for r in recipients if r not in refused],
             "refused": list(refused),
         }
+        if result["accepted"] and result["refused"]:
+            result["data_accepted"] = True
         with database() as db:
             db.execute(
                 "UPDATE sends SET result=? WHERE email=? AND request=?",
@@ -386,7 +510,145 @@ def submit_digest(account, request, digest, msg, *, before_submit=None):
         return result
 
 
+def delivery_state(state, result):
+    # Older releases stored every SMTP response as 'finished'.
+    if state == "finished" and result and result.get("refused"):
+        return "partial" if result.get("accepted") else "failed"
+    return state
+
+
+def revision_key(ref):
+    return ref.account, ref.folder, ref.validity, ref.uid
+
+
+def latest_revision(db, ref):
+    seen = set()
+    while revision_key(ref) not in seen:
+        seen.add(revision_key(ref))
+        entry = db.execute(
+            "SELECT result FROM revisions WHERE email=? AND folder=? AND validity=? AND uid=?",
+            revision_key(ref),
+        ).fetchone()
+        if not entry:
+            return ref
+        if not entry[0]:
+            raise Problem("Правка не завершена. Повторите сохранение черновика.")
+        ref = Ref(**json.loads(entry[0])["ref"])
+    raise Problem("Не удалось определить текущую версию черновика.")
+
+
+def ensure_available(db, ref, message_id=None):
+    if latest_revision(db, ref) != ref:
+        raise Problem("Этот черновик заменён при правке. Выберите последнюю версию.")
+    if db.execute(
+        """SELECT 1 FROM delivery_jobs WHERE email=? AND state='saving_draft'
+           AND json_extract(result,'$.previous_ref')=?""",
+        (ref.account, ref.model_dump_json()),
+    ).fetchone():
+        raise Problem("Сохранение черновика не завершено. Повторите правку в очереди.")
+    # IMAP can expose a successful APPEND before this process records its
+    # source permissions. Keep the new copy inert until recovery has finished.
+    if (
+        message_id
+        and db.execute(
+            """SELECT 1 FROM revisions WHERE email=? AND message_id=? AND result IS NULL
+           UNION ALL SELECT 1 FROM delivery_jobs WHERE email=? AND state='saving_draft'
+           AND json_extract(result,'$.check_drafts_for')=? LIMIT 1""",
+            (ref.account, str(message_id), ref.account, str(message_id)),
+        ).fetchone()
+    ):
+        raise Problem("Правка не завершена. Повторите сохранение исходного черновика.")
+
+
+def copy_thread_headers(msg, original):
+    for header in ("In-Reply-To", "References"):
+        if original.get(header):
+            msg[header] = original[header]
+
+
+def verify_legacy_revision(client, account, ref, letter, saved):
+    # Before draft_appends, Ma-Ru recorded only the input digest and Message-ID.
+    # Rebuild the message, allowing for generated MIME fields.
+    expected = build(client, account, letter)
+    if not letter.sources():
+        copy_thread_headers(expected, mail.reply_source(client, ref, account))
+    for name in ("Date", "Message-ID"):
+        if saved.get(name):
+            expected.replace_header(name, saved[name])
+    if expected.is_multipart() and saved.get_boundary():
+        expected.set_boundary(saved.get_boundary())
+    if expected.as_bytes() != saved.as_bytes(policy=policy.SMTP):
+        raise Problem(
+            "Найденный черновик изменился. Сверьте содержимое до повтора правки."
+        )
+
+
+def find_saved_draft(client, account, folder, message_id, *, revision=None):
+    """Only a complete IMAP snapshot can prove a lost APPEND did not create a draft."""
+    allow(account.email, folder, client)
+    info = client.select_folder(folder, readonly=True)
+    validity = info[b"UIDVALIDITY"]
+    match = None
+    for batch in batched(mail.newest_uids(client, info[b"UIDNEXT"], ["ALL"]), 100):
+        rows = client.fetch(batch, [mail.HEADER_PEEK])
+        for uid in batch:
+            if uid not in rows:
+                raise Problem(
+                    "Сервер вернул не все заголовки черновиков. Повторите правку."
+                )
+            header = mail.fetched_headers(rows[uid])
+            if not header.get("Message-ID"):
+                # A partial header FETCH must not trigger a duplicate APPEND.
+                candidate = Ref(
+                    account=account.email, folder=folder, validity=validity, uid=uid
+                )
+                header = raw_message(client, candidate, account)
+            if message_id not in [str(v) for v in header.get_all("Message-ID", [])]:
+                continue
+            if match or len(header.get_all("Message-ID", [])) != 1:
+                raise Problem("Найдено несколько черновиков с Message-ID " + message_id)
+            match = Ref(
+                account=account.email, folder=folder, validity=validity, uid=uid
+            )
+    if not match:
+        after = client.select_folder(folder, readonly=True)
+        if after[b"UIDVALIDITY"] != validity or after[b"UIDNEXT"] != info[b"UIDNEXT"]:
+            raise Problem("Состав Черновиков изменился. Повторите правку.")
+        # No draft to protect from cleanup. Keep a tombstone so a copy later
+        # restored from another folder cannot be sent as an unrelated draft.
+        with database() as db:
+            db.execute(
+                "UPDATE draft_appends SET sources=NULL WHERE email=? AND message_id=? AND ref IS NULL",
+                (account.email, message_id),
+            )
+        return None
+    raw = mail.raw_bytes(client, match, account)
+    with database() as db:
+        sent = db.execute(
+            "SELECT digest FROM draft_appends WHERE email=? AND message_id=?",
+            (account.email, message_id),
+        ).fetchone()
+    if sent and hashlib.sha256(raw).hexdigest() != sent["digest"]:
+        raise Problem(
+            "Найденный черновик изменился. Проверьте Message-ID " + message_id
+        )
+    saved = mail.PARSER.parsebytes(raw)
+    if str(saved.get("Message-ID")) != message_id or [
+        a.lower() for a in header_addresses(saved, "From")
+    ] != [account.email]:
+        raise Problem("Сверьте найденный черновик по Message-ID " + message_id)
+    if revision is not None and not sent:
+        ref, letter = revision
+        if ref == match or ref.validity != match.validity:
+            raise Problem("Проверьте исходный черновик перед повтором правки.")
+        verify_legacy_revision(client, account, ref, letter, saved)
+    return match, saved
+
+
 def revise(client, account, ref, letter, sources):
+    from .delivery import allowed
+
+    allowed(letter.sources())
     lock_name = hashlib.sha256(ref.model_dump_json().encode()).hexdigest()
     try:
         with FileLock(accounts.DATA / f"revision-{lock_name}.lock", timeout=0):
@@ -395,57 +657,10 @@ def revise(client, account, ref, letter, sources):
         raise Problem("Сохранение этого черновика ещё выполняется.") from None
 
 
-def recovered_draft(client, account, ref, msg, sources):
-    """Reconcile an interrupted APPEND by its reserved Message-ID before retrying."""
-    marker = str(msg["Message-ID"])
-    found = search_folder(client, account, ref.folder, Filter(message_id=marker), 2)
-    if not found["messages"]:
-        return None
-    if len(found["messages"]) != 1:
-        raise Problem("Проверьте несколько черновиков с Message-ID " + marker)
-    saved_ref = Ref(**found["messages"][0]["ref"])
-    saved = raw_message(client, saved_ref, account)
-
-    def signature(item):
-        return (
-            tuple(
-                tuple(map(str, item.get_all(k, [])))
-                for k in (
-                    "Message-ID",
-                    "From",
-                    "To",
-                    "Cc",
-                    "Bcc",
-                    "Subject",
-                    "In-Reply-To",
-                    "References",
-                )
-            ),
-            mail.body(item),
-            [
-                (
-                    part.get_filename(),
-                    part.get_content_type(),
-                    hashlib.sha256(mail.attachment_content(part)).digest(),
-                )
-                for part in mail.parts(item)
-            ],
-        )
-
-    # Compare the transmitted CRLF representation, not the in-memory LF payload.
-    expected = mail.PARSER.parsebytes(msg.as_bytes())
-    if (
-        saved_ref == ref
-        or saved_ref.validity != ref.validity
-        or signature(saved) != signature(expected)
-    ):
-        raise Problem("Найденный черновик изменился. Проверьте Message-ID " + marker)
-    return register_draft(account, ref.folder, saved_ref, saved, sources, 2)
-
-
 def revise_locked(client, account, ref, letter, sources):
     from . import removal
 
+    access = accounts.connection_id(account)
     if ref.folder != special(client, "drafts"):
         raise Problem("Для редактирования выберите письмо из Черновиков.")
     trash = special(client, "trash")
@@ -453,70 +668,88 @@ def revise_locked(client, account, ref, letter, sources):
     allow(account.email, trash, client)
     if trash == ref.folder:
         raise Problem("Выберите разные системные папки для Черновиков и Корзины.")
-    key = (account.email, ref.folder, ref.validity, ref.uid)
+    key = revision_key(ref)
     digest = hashlib.sha256(letter.fingerprint()).hexdigest()
     with database() as db:
         old = db.execute(
             "SELECT digest,message_id,result FROM revisions WHERE email=? AND folder=? AND validity=? AND uid=?",
             key,
         ).fetchone()
-        if old:
+        if old and old["result"]:
             if old["digest"] != digest:
                 raise Problem(
                     "Эта версия уже редактировалась. Получите актуальный черновик."
                 )
-            if old["result"]:
-                return json.loads(old["result"])
-    msg = build(client, account, letter)
+            return json.loads(old["result"])
+
+    recovered = None
+    if old:
+        recovered = find_saved_draft(
+            client, account, ref.folder, old["message_id"], revision=(ref, letter)
+        )
+        if recovered and old["digest"] != digest:
+            raise Problem(
+                "Найдена сохранённая версия. Повторите прежнюю правку для восстановления по Message-ID "
+                + old["message_id"]
+            )
+    msg = recovered[1] if recovered else build(client, account, letter)
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        access = removal.access_key(db, account.email)
+        removal.check_access(db, account.email, access)
+        if old and not recovered:
+            # Older releases marked the original as obsolete before APPEND.
+            db.execute(
+                "UPDATE draft_origins SET protected=2 WHERE ref=? AND protected<0",
+                (ref.model_dump_json(),),
+            )
+            db.execute(
+                "DELETE FROM revisions WHERE email=? AND folder=? AND validity=? AND uid=?",
+                key,
+            )
         mail.checked_folder(client, ref, account, write=True)
         state = db.execute(
-            "SELECT state FROM delivery_jobs WHERE email=? AND draft_ref=?",
+            "SELECT state,result FROM delivery_jobs WHERE email=? AND draft_ref=?",
             (account.email, ref.model_dump_json()),
         ).fetchone()
-        if state and state[0] not in ("stopped", "failed"):
+        if state and delivery_state(
+            state[0], json.loads(state[1]) if state[1] else None
+        ) not in ("stopped", "failed"):
             raise Problem(
                 "Этот черновик связан с очередью. Используйте edit_queued_email и номер отправки."
             )
         origin = db.execute(
             "SELECT protected FROM draft_origins WHERE ref=?", (ref.model_dump_json(),)
         ).fetchone()
-        if not old and origin and origin[0] < 0:
+        if origin and origin[0] < 0 and not recovered:
             raise Problem("Выберите последнюю версию черновика.")
-        if ref.uid not in client.get_flags([ref.uid]):
-            raise Problem("Исходный черновик перемещён. Обновите список.")
-        old_msg = mail.reply_source(client, ref, account)
-        if not letter.reply_to_message and not letter.forward_message:
-            for header in ("In-Reply-To", "References"):
-                if old_msg.get(header):
-                    msg[header] = old_msg[header]
-        # A pending revision protects the source from send/cleanup until APPEND is confirmed.
-        if old:
-            msg.replace_header("Message-ID", old["message_id"])
-        else:
+        if not recovered:
+            if ref.uid not in client.get_flags([ref.uid]):
+                raise Problem("Исходный черновик перемещён. Обновите список.")
+            old_msg = mail.reply_source(client, ref, account)
+            ensure_available(db, ref, old_msg.get("Message-ID"))
+            if not letter.sources():
+                copy_thread_headers(msg, old_msg)
             db.execute(
                 "INSERT INTO revisions VALUES(?,?,?,?,?,?,NULL)",
                 (*key, digest, str(msg["Message-ID"])),
             )
 
-    for src in (letter.reply_to_message, letter.forward_message):
-        if src and src not in sources:
+    for src in letter.sources():
+        if src not in sources:
             sources = [*sources, src]
-    result = recovered_draft(client, account, ref, msg, sources) if old else None
-    if result is None:
-        mail.checked_folder(client, ref, account)
+    if recovered:
+        result = registered_draft(account, msg, sources, 2, ref.folder, recovered[0])
+    else:
         result = save_draft(client, account, msg, sources, protected=2)
     result["original"] = "check_original"
 
     def record():
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
-            if removal.access_key(db, account.email) != access:
-                raise Problem("Подключение изменилось. Проверьте обе версии черновика.")
+            removal.check_access(db, account.email, access)
             db.execute(
-                "INSERT INTO draft_origins VALUES(?,?,?,-1) ON CONFLICT(ref) DO UPDATE SET protected=-1",
+                """INSERT INTO draft_origins VALUES(?,?,?,-1)
+                   ON CONFLICT(ref) DO UPDATE SET protected=-1""",
                 (
                     account.email,
                     ref.model_dump_json(),
@@ -529,12 +762,11 @@ def revise_locked(client, account, ref, letter, sources):
             )
 
     record()
-
-    before_delete = removal.move_guard(client, account.email, access, ref.folder, trash)
     try:
         mail.checked_folder(client, ref, account, write=True)
-        reply = removal.move_uids(client, [ref.uid], trash, before_delete=before_delete)
-        removal.record_move(account.email, trash, 1, reply)
+        check = removal.move_guard(client, account.email, access, ref.folder, trash)
+        reply = removal.move_uids(client, [ref.uid], trash, before_delete=check)
+        removal.record_move(account.email, trash, 1, reply, [ref])
     except (IMAP4.error, OSError, Problem):
         return result
     result["original"] = "moved_to_trash"

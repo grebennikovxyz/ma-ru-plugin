@@ -23,12 +23,25 @@ def local_database(tmp_path, monkeypatch):
 
 
 def consent():
-    data = SimpleNamespace(
-        send_to_these_addresses=True, move_listed_messages_to_trash=True
-    )
-    return SimpleNamespace(
-        elicit=AsyncMock(return_value=SimpleNamespace(action="accept", data=data))
-    )
+    data = SimpleNamespace(send_to_these_addresses=True)
+    elicit = AsyncMock(return_value=SimpleNamespace(action="accept", data=data))
+
+    async def respond(prompt, schema):
+        if (
+            elicit.return_value.action == "accept"
+            and "confirmation" in schema.model_fields
+        ):
+            return await accept_digest(prompt, schema)
+        return elicit.return_value
+
+    elicit.side_effect = respond
+    return SimpleNamespace(elicit=elicit)
+
+
+async def accept_digest(prompt, schema):
+    phrase = prompt.splitlines()[-1]
+    assert phrase.startswith("Удалить по дайджесту R-")
+    return SimpleNamespace(action="accept", data=schema(confirmation=phrase))
 
 
 def send_now(coroutine):
@@ -155,10 +168,14 @@ class Box:
 
     def move(self, ids, dest):
         assert self.writable
+        assigned = []
         for i in ids:
-            self.data[dest][max(self.data[dest], default=0) + 1] = self.data[
-                self.selected
-            ].pop(i)
+            uid = max(self.data[dest], default=0) + 1
+            self.data[dest][uid] = self.data[self.selected].pop(i)
+            assigned.append(uid)
+        src = ",".join(map(str, ids))
+        dst = ",".join(map(str, assigned))
+        return f"[COPYUID {self.validity} {src} {dst}]".encode()
 
 
 @pytest.fixture

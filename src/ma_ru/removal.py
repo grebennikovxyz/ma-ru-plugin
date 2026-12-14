@@ -1,35 +1,55 @@
 """UID-bound moves and permanent cleanup of server-advertised system folders."""
 
-import imaplib
 import json
 import re
 import time
 from collections import defaultdict
+from email.utils import getaddresses
+from imaplib import IMAP4
+from itertools import batched
 
-from pydantic import BaseModel, Field
+from mcp.shared.exceptions import McpError
+from pydantic import BaseModel, Field, ValidationError
 
-from . import folders, mail
-from .accounts import Problem, current, database
+from . import accounts, folders, mail
+from .accounts import Problem, current, database, profiles
 from .transport import mailbox
 
 
 class ConfirmTrash(BaseModel):
-    move_listed_messages_to_trash: bool = Field(
-        title="Переместить только перечисленные письма"
+    confirmation: str = Field(
+        title="Введите фразу под списком писем", min_length=1, max_length=80
     )
 
 
-def printable(value):
+def printable(value, limit=None):
     # Render a single line per message, including attacker-controlled headers, as quoted data.
-    import unicodedata
+    text = "".join(c if c.isprintable() else " " for c in str(value))
+    if limit and len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return json.dumps(text, ensure_ascii=False).replace("`", r"\u0060")
 
-    return json.dumps(
-        "".join(
-            c if not unicodedata.category(c).startswith("C") else " "
-            for c in str(value)
-        ),
-        ensure_ascii=False,
-    )
+
+def needs_digest(client, dest, role):
+    cleanup_flags = {r"\trash", r"\junk", r"\spam", r"\drafts"}
+    target = dest.casefold()
+    if (
+        role in {"trash", "spam", "drafts"}
+        or folders.SYSTEM_ROOTS.get(target) in cleanup_flags
+    ):
+        return True
+    trash = set()
+    spam = set()
+    for flags, _, name in folders._listed(client):
+        roles = {flag.decode().lower() for flag in flags}
+        if name.casefold() == target and roles & cleanup_flags:
+            return True
+        if r"\trash" in roles:
+            trash.add(name)
+        if roles & {r"\junk", r"\spam"}:
+            spam.add(name)
+    # A named destination may be a cleanup folder with unverified roles.
+    return len(trash) != 1 or len(spam) != 1
 
 
 def inspect(client, acc, groups, folder, role):
@@ -42,16 +62,31 @@ def inspect(client, acc, groups, folder, role):
         rows = mail.summaries(client, acc, refs[0].folder, refs[0].validity, uids)
         if len(rows) != len(uids):
             raise Problem("Выборка изменилась. Повторите поиск перед перемещением.")
-        result.extend((r["ref"], r["From"], r["Date"], r["Subject"]) for r in rows)
-    trash = folders.verified_role(client, "trash")
-    spam = folders.verified_role(client, "spam")
-    sensitive = (
-        role in {"trash", "spam"}
-        or not trash
-        or not spam
-        or dest.casefold() in {trash.casefold(), (spam or "").casefold()}
-    )
-    return dest, result, sensitive
+        result.extend(
+            (r["ref"], r["From"], r["To"], r["Cc"], r["Date"], r["Subject"])
+            for r in rows
+        )
+    return dest, result, needs_digest(client, dest, role)
+
+
+def check_access(db, email, access, *, preview=False):
+    row = db.execute(
+        "SELECT mode,secret FROM accounts WHERE email=?", (email,)
+    ).fetchone()
+    if not row or accounts.revision_of(row["secret"]) != access:
+        raise Problem("Подключение изменилось. Проверьте права на ящик.")
+    if not preview and row["mode"] not in {"organize", "send"}:
+        raise Problem("Нет разрешения на изменение почты.")
+
+
+def move_guard(client, email, access, source, destination):
+    def check(*, expunge=False):
+        folders.allow(email, source, client)
+        folders.allow(email, destination, client)
+        with database() as db:
+            check_access(db, email, access)
+
+    return check
 
 
 def move_uids(client, uids, dest, *, before_delete=None):
@@ -60,6 +95,8 @@ def move_uids(client, uids, dest, *, before_delete=None):
             before_delete()
         return client.move(uids, dest)
     elif client.has_capability("UIDPLUS"):
+        if before_delete:
+            before_delete()  # COPY is itself a write, even if deletion later stops.
         reply = client.copy(uids, dest)
         try:
             if before_delete:
@@ -85,7 +122,7 @@ def move_uids(client, uids, dest, *, before_delete=None):
             client.uid_expunge(uids)
         except Problem:
             raise
-        except (imaplib.IMAP4.error, OSError, ValueError):
+        except (IMAP4.error, OSError, ValueError):
             raise Problem(
                 "Копия уже создана. Проверьте обе папки перед повтором перемещения."
             ) from None
@@ -96,48 +133,131 @@ def move_uids(client, uids, dest, *, before_delete=None):
         )
 
 
-def record_move(email, dest, count, reply):
-    match = re.search(
-        rb"\bCOPYUID (\d+) [\d:,]+ ([\d:,]+)\]", reply or b"", re.IGNORECASE
-    )
-    if not match:
-        return
+def _uid_set(data, count):
     uids = []
-    for part in match[2].split(b","):
+    for part in data.split(b","):
         bounds = part.split(b":")
         if len(bounds) > 2 or not all(b.isdigit() and len(b) <= 10 for b in bounds):
-            return
-        lo, hi = sorted([int(bounds[0]), int(bounds[-1])])
-        if lo < 1 or hi - lo + 1 > count - len(uids):
-            return
-        uids.extend(range(lo, hi + 1))
-    if len(uids) == count:
-        with database() as db:
-            db.executemany(
-                "INSERT OR IGNORE INTO observed_uids VALUES(?,?,?,?,?)",
-                [(email, dest, int(match[1]), u, time.time()) for u in uids],
-            )
+            return []
+        start, end = int(bounds[0]), int(bounds[-1])
+        if not (1 <= min(start, end) <= max(start, end) <= 4294967295):
+            return []
+        if abs(end - start) + 1 > count - len(uids):
+            return []
+        step = 1 if start <= end else -1
+        uids.extend(range(start, end + step, step))
+    return uids if len(set(uids)) == count else []
+
+
+def record_move(email, dest, count, reply, sources=()):
+    match = re.search(
+        rb"\bCOPYUID (\d{1,10}) ([\d:,]+) ([\d:,]+)\]", reply or b"", re.IGNORECASE
+    )
+    if not match or not (1 <= int(match[1]) <= 4294967295):
+        return
+    old = _uid_set(match[2], count)
+    new = _uid_set(match[3], count)
+    validity = int(match[1])
+    if not old or not new:
+        return
+    refs = {r.uid: r for r in sources if r.account == email}
+    with database() as db:
+        db.executemany(
+            "INSERT OR IGNORE INTO observed_uids VALUES(?,?,?,?,?)",
+            [(email, dest, validity, u, time.time()) for u in new],
+        )
+        # Never guess a destination from Message-ID or the request's UID order.
+        if set(refs) == set(old):
+            for src, dst in zip(old, new):
+                ref = refs[src]
+                source = mail.tag_identity(ref.folder, ref.validity, src)
+                target = mail.tag_identity(dest, validity, dst)
+                if source != target:
+                    old_ref = ref.model_dump_json()
+                    new_ref = mail.Ref(
+                        account=email, folder=dest, validity=validity, uid=dst
+                    ).model_dump_json()
+                    # Retain the guard for a moved draft. A job already tied to
+                    # the old UID must not become sendable a second time.
+                    db.execute(
+                        """INSERT OR IGNORE INTO draft_origins
+                           SELECT email,?,sources,CASE WHEN EXISTS(
+                             SELECT 1 FROM delivery_jobs WHERE email=? AND draft_ref=?
+                           ) THEN -1 ELSE protected END
+                           FROM draft_origins WHERE email=? AND ref=?""",
+                        (new_ref, email, old_ref, email, old_ref),
+                    )
+                    db.execute(
+                        "UPDATE draft_appends SET ref=? WHERE email=? AND ref=?",
+                        (new_ref, email, old_ref),
+                    )
+                    db.execute(
+                        "INSERT OR IGNORE INTO local_tags SELECT email,flag,? FROM local_tags WHERE email=? AND identity=?",
+                        (target, email, source),
+                    )
+                    db.execute(
+                        "DELETE FROM local_tags WHERE email=? AND identity=?",
+                        (email, source),
+                    )
 
 
 async def confirm_snapshot(ctx, email, dest, snapshot):
+    with database() as db:
+        number = db.execute(
+            """INSERT INTO removal_counter VALUES(1,1)
+               ON CONFLICT(id) DO UPDATE SET number=number+1 RETURNING number"""
+        ).fetchone()[0]
+    digest_id = f"R-{number:02d}"
+    phrase = f"Удалить по дайджесту {digest_id}"
+    own = {item["email"].casefold() for item in profiles()} | {email.casefold()}
     lines = [
-        f"Переместить перечисленные письма? Ящик {email}. Папка назначения {printable(dest)}."
+        f"Дайджест {digest_id}. Писем к перемещению: {len(snapshot)}.",
+        "```",
+        f"Ящик {printable(email)} → папка {printable(dest)}",
+        "Папка · UID · Корреспондент · Дата · Тема",
     ]
-    for ref, sender, date, subject in snapshot:
+    for ref, sender, to, cc, date, subject in snapshot:
+        peer = next(
+            (
+                f"{name[:80]} <{addr}>" if name else addr
+                for field in (sender, to, cc)
+                for name, addr in getaddresses([field])
+                if addr and addr.casefold() not in own
+            ),
+            "Внешний корреспондент не указан",
+        )
         lines.append(
             " · ".join(
-                map(printable, (ref["folder"], ref["uid"], sender, date, subject))
+                (
+                    printable(ref["folder"]),
+                    str(ref["uid"]),
+                    printable(peer),
+                    printable(date, 80),
+                    printable(subject, 200),
+                )
             )
         )
-    response = await ctx.elicit("\n".join(lines), ConfirmTrash)
-    if response.action != "accept" or not response.data.move_listed_messages_to_trash:
-        raise Problem("Письма сохранены.")
+    lines.extend(
+        ["```", "Для подтверждения введите в поле формы точную фразу:", phrase]
+    )
+    try:
+        response = await ctx.elicit("\n".join(lines), ConfirmTrash)
+    except (McpError, ValidationError) as exc:
+        raise Problem(
+            "Письма сохранены. Требуется ответ владельца в текстовой форме MCP."
+        ) from exc
+    if response.action != "accept" or response.data.confirmation != phrase:
+        raise Problem(
+            "Письма сохранены. Подтверждение для этого дайджеста не получено."
+        )
+    return digest_id
 
 
 async def move(refs, folder, role, ctx, connect):
     if bool(folder) == bool(role):
         raise Problem("Укажите имя папки или её роль.")
     acc = current(refs[0].account, "organize")
+    access = accounts.connection_id(acc)
     groups = defaultdict(list)
     for r in {r.model_dump_json(): r for r in refs}.values():
         if r.account != acc.email:
@@ -145,12 +265,13 @@ async def move(refs, folder, role, ctx, connect):
         groups[r.folder, r.validity].append(r)
     with connect(acc) as client:
         dest, snapshot, sensitive = inspect(client, acc, groups, folder, role)
-        needs_consent = len(snapshot) > 1 and sensitive
-    if needs_consent:
-        await confirm_snapshot(ctx, acc.email, dest, snapshot)
-    with database() as db:
-        access = access_key(db, acc.email)
-    with connect(current(acc.email, "organize")) as client:
+    digest_id = (
+        await confirm_snapshot(ctx, acc.email, dest, snapshot) if sensitive else None
+    )
+    acc = current(acc.email, "organize")
+    if accounts.connection_id(acc) != access:
+        raise Problem("Подключение изменилось. Повторите поиск перед перемещением.")
+    with connect(acc) as client:
         if inspect(client, acc, groups, folder, role) != (dest, snapshot, sensitive):
             raise Problem("Выборка изменилась. Повторите поиск.")
         moved = []
@@ -162,37 +283,19 @@ async def move(refs, folder, role, ctx, connect):
             if dest != subset[0].folder:
                 check = move_guard(client, acc.email, access, subset[0].folder, dest)
                 reply = move_uids(client, uids, dest, before_delete=check)
-                record_move(acc.email, dest, len(uids), reply)
+                record_move(acc.email, dest, len(uids), reply, subset)
             moved.extend(r.model_dump() for r in subset)
-    return {"destination": dest, "uids": [r["uid"] for r in moved], "messages": moved}
-
-
-def access_key(db, email, *, preview=False):
-    row = db.execute(
-        "SELECT mode,secret FROM accounts WHERE email=?", (email,)
-    ).fetchone()
-    if not row or (not preview and row["mode"] not in {"organize", "send"}):
-        raise Problem("Нет разрешения на изменение почты.")
-    return row["secret"]
-
-
-def move_guard(client, email, access, source, destination):
-    def check(*, expunge=False):
-        folders.allow(email, source, client)
-        folders.allow(email, destination, client)
-        with database() as db:
-            if access_key(db, email) != access:
-                raise Problem("Подключение изменилось. Проверьте обе папки.")
-
-    return check
+    result = {"destination": dest, "uids": [r["uid"] for r in moved], "messages": moved}
+    if digest_id:
+        result["digest_id"] = digest_id
+    return result
 
 
 def cleanup(acc, role, days, connect=mailbox, *, preview=False):
     threshold = (
         days if days is not None else {"spam": 0, "trash": 10, "drafts": 7}[role]
     )
-    with database() as db:
-        original_access = access_key(db, acc.email, preview=preview)
+    access = accounts.connection_id(acc)
     with connect(acc) as client:
         folder = folders.verified_role(client, role)
         if not folder:
@@ -204,7 +307,7 @@ def cleanup(acc, role, days, connect=mailbox, *, preview=False):
             raise Problem("Точная очистка требует UIDPLUS.")
         info = client.select_folder(folder, readonly=preview)
         validity = info[b"UIDVALIDITY"]
-        uids = list(mail.uid_pages(client, info[b"UIDNEXT"], ["ALL"]))
+        uids = sorted(set(mail.newest_uids(client, info[b"UIDNEXT"], ["ALL"])))
         now = time.time()
         deleted = 0
         protected = 0
@@ -213,14 +316,11 @@ def cleanup(acc, role, days, connect=mailbox, *, preview=False):
         unknown_sizes = 0
         # UIDVALIDITY+UID is immutable; editing a stored IMAP draft creates a new UID.
         # Even INTERNALDATE may have been preserved by COPY into Trash or Drafts.
-        from itertools import batched
-
         for group in batched(uids, 100):
             folders.allow(acc.email, folder, client)
             with database() as db:
                 db.execute("BEGIN" if preview else "BEGIN IMMEDIATE")
-                if access_key(db, acc.email, preview=preview) != original_access:
-                    raise Problem("Подключение изменилось. Проверьте права на ящик.")
+                check_access(db, acc.email, access, preview=preview)
                 rules = {
                     r["folder"]: (r["mode"], r["delimiter"])
                     for r in db.execute(
@@ -247,7 +347,7 @@ def cleanup(acc, role, days, connect=mailbox, *, preview=False):
                         UNION ALL SELECT 1 FROM draft_origins WHERE email=? AND ref=? AND protected>0
                         UNION ALL SELECT 1 FROM revisions WHERE email=? AND folder=? AND validity=? AND uid=? AND result IS NULL
                         UNION ALL SELECT 1 FROM delivery_jobs WHERE email=? AND state='saving_draft'
-                            AND json_extract(result, '$.previous_ref')=? LIMIT 1""",
+                        AND json_extract(result,'$.previous_ref')=? LIMIT 1""",
                             (
                                 acc.email,
                                 ref,
@@ -274,31 +374,32 @@ def cleanup(acc, role, days, connect=mailbox, *, preview=False):
                         candidates.append(uid)
                 if candidates and role == "drafts":
                     pending_ids = {
-                        json.loads(row[0]).get("check_drafts_for")
-                        for row in db.execute(
-                            "SELECT result FROM delivery_jobs WHERE email=? AND state IN ('saving_draft','stopped') AND result IS NOT NULL",
-                            (acc.email,),
-                        )
-                    }
-                    pending_ids.update(
                         row[0]
                         for row in db.execute(
-                            "SELECT message_id FROM revisions WHERE email=? AND folder=? AND result IS NULL",
-                            (acc.email, folder),
+                            """SELECT json_extract(result,'$.check_drafts_for') FROM delivery_jobs
+                               WHERE email=? AND state IN ('saving_draft','stopped') AND result IS NOT NULL
+                               UNION ALL SELECT message_id FROM revisions WHERE email=? AND result IS NULL
+                               UNION ALL SELECT message_id FROM draft_appends
+                               WHERE email=? AND ref IS NULL AND sources IS NOT NULL""",
+                            (acc.email, acc.email, acc.email),
                         )
-                    )
-                    pending_ids.discard(None)
+                        if row[0]
+                    }
                     if pending_ids:
                         headers = client.fetch(candidates, [mail.HEADER_PEEK])
-                        safe = [
-                            uid
-                            for uid in candidates
-                            if uid in headers
-                            and str(
-                                mail.fetched_headers(headers[uid]).get("Message-ID", "")
+                        safe = []
+                        for uid in candidates:
+                            if uid not in headers:
+                                continue
+                            values = mail.fetched_headers(headers[uid]).get_all(
+                                "Message-ID", []
                             )
-                            not in pending_ids
-                        ]
+                            if (
+                                len(values) == 1
+                                and values[0]
+                                and str(values[0]) not in pending_ids
+                            ):
+                                safe.append(uid)
                         protected += len(candidates) - len(safe)
                         candidates = safe
                 eligible += len(candidates)
