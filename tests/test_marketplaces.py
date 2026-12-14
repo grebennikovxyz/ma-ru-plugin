@@ -1,5 +1,7 @@
 import hashlib
+import json
 import sys
+import tarfile
 from pathlib import Path
 from urllib.error import HTTPError
 
@@ -12,6 +14,29 @@ import marketplace_versions
 
 def test_checkout_matches_marketplaces():
     marketplace_versions.synchronize()
+
+
+def test_clawhub_bootstraps_the_bundled_server_without_a_global_cli(
+    tmp_path, monkeypatch
+):
+    import package
+
+    monkeypatch.setattr(package, "DIST", tmp_path)
+    with tarfile.open(package.clawhub_package()) as bundle:
+        entry = json.load(bundle.extractfile("package/.mcp.json"))["mcpServers"][
+            "ma-ru"
+        ]
+        assert entry["command"] == "node"
+        assert entry["args"] == ["${CLAUDE_PLUGIN_ROOT}/launch.mjs", "serve"]
+        assert bundle.extractfile("package/launch.mjs").read()
+        for source in (package.ROOT / "src/ma_ru").glob("*.py"):
+            path = source.relative_to(package.ROOT).as_posix()
+            assert bundle.extractfile("package/" + path).read() == source.read_bytes()
+        assert (
+            bundle.extractfile("package/pyproject.toml").read()
+            == (package.ROOT / "pyproject.toml").read_bytes()
+        )
+        assert "package/openclaw.plugin.json" not in bundle.getnames()
 
 
 @pytest.mark.parametrize("channel", ["package", "skill"])

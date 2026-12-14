@@ -1,0 +1,23 @@
+{
+  "id": "ma-ru",
+  "name": "Ma-Ru",
+  "version": "0.5.0",
+  "skills": [
+    "./skills"
+  ],
+  "configSchema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "mcpServers": {
+    "ma-ru": {
+      "command": "node",
+      "args": [
+        "./launch.mjs",
+        "serve"
+      ],
+      "connectionTimeoutMs": 240000
+    }
+  }
+}

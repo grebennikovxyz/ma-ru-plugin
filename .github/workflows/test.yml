@@ -28,6 +28,11 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         with:
           node-version: '24'
+      - name: Check the OpenClaw bundle and repeat startup without uv on PATH
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python -m pip install uv
+          python scripts/check_openclaw_bundle.py
       - name: Test and pack the n8n community node
         if: matrix.os == 'ubuntu-latest'
         working-directory: n8n

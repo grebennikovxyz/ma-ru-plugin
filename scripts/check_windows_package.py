@@ -32,12 +32,24 @@ async def verify(folder):
         params = StdioServerParameters(
             command=str(command),
             args=["-I", "-B", "-c", bootstrap, str(folder / "qa-data"), "serve"],
-            env={"LOCALAPPDATA": str(folder / "qa-data"), "XDG_STATE_HOME": str(folder / "qa-data")},
+            env={
+                "LOCALAPPDATA": str(folder / "qa-data"),
+                "XDG_STATE_HOME": str(folder / "qa-data"),
+            },
         )
         async with stdio_client(params) as (r, w), ClientSession(r, w) as session:
             await session.initialize()
             names = {tool.name for tool in (await session.list_tools()).tools}
+            catalog = (
+                Path(__file__).resolve().parents[1] / "n8n/nodes/MaRu/catalog.json"
+            )
+            assert names == set(json.loads(catalog.read_bytes()))
             assert {
+                "begin_mailbox_connection",
+                "apply_bulk_labels",
+                "run_routing_rule",
+                "acknowledge_routing_rule",
+                "search_message_ids",
                 "poll_new",
                 "prepare_reply",
                 "mailbox_overview",

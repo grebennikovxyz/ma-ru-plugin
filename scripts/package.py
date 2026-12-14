@@ -13,6 +13,13 @@ ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugins" / "ma-ru"
 DIST = ROOT / "dist"
 VERSION = json.loads((PLUGIN / "plugin.json").read_bytes())["version"]
+SUPPORT_FILES = (
+    "LICENSE",
+    "NOTICE",
+    "docs/marketplaces.md",
+    "docs/ya-ma-parity-2026-12-14.md",
+    "n8n/README.md",
+)
 FILES = (
     "plugin.json",
     ".codex-plugin/plugin.json",
@@ -22,6 +29,17 @@ FILES = (
     "skills/ma-ru/SKILL.md",
     "assets/envelope.svg",
 )
+
+
+def backend_files():
+    # Build the same package as the CLI without keeping a second source tree.
+    return [
+        "pyproject.toml",
+        *(
+            p.relative_to(ROOT).as_posix()
+            for p in sorted((ROOT / "src/ma_ru").glob("*.py"))
+        ),
+    ]
 
 
 def runtime_files(archive, runtime, packages):
@@ -96,8 +114,18 @@ def package(runtime=None):
                 archive.writestr(f, content)
             readme = (ROOT / "README.md").read_text(encoding="utf-8")
             archive.writestr("README.md", readme)
-            for f in ("LICENSE", "NOTICE", "docs/marketplaces.md"):
+            for f in SUPPORT_FILES:
                 archive.write(ROOT / f, f)
+            if not runtime:
+                for f in (
+                    "openclaw.plugin.json",
+                    "package.json",
+                    "openclaw.js",
+                    "launch.mjs",
+                ):
+                    archive.write(PLUGIN / f, f)
+                for f in backend_files():
+                    archive.write(ROOT / f, f)
             if runtime:
                 runtime_files(archive, runtime, packages)
                 archive.writestr(
@@ -115,19 +143,33 @@ def clawhub_package():
     path = DIST / f"ma-ru-{VERSION}-clawhub.tgz"
     with tarfile.open(path, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
         metadata = json.dumps(
-            {"name": "@grebennikovxyz/ma-ru", "version": VERSION, "license": "Apache-2.0"}
+            {
+                "name": "@grebennikovxyz/ma-ru",
+                "version": VERSION,
+                "license": "Apache-2.0",
+            }
         ).encode()
         entry = tarfile.TarInfo("package/package.json")
         entry.size = len(metadata)
         archive.addfile(entry, io.BytesIO(metadata))
+        config = json.loads((PLUGIN / "openclaw.plugin.json").read_bytes())[
+            "mcpServers"
+        ]
+        config["ma-ru"].update(
+            type="stdio", args=["${CLAUDE_PLUGIN_ROOT}/launch.mjs", "serve"]
+        )
+        metadata = json.dumps({"mcpServers": config}, indent=2).encode()
+        entry = tarfile.TarInfo("package/.mcp.json")
+        entry.size = len(metadata)
+        archive.addfile(entry, io.BytesIO(metadata))
         for name in (
             ".claude-plugin/plugin.json",
-            ".mcp.json",
+            "launch.mjs",
             "assets/envelope.svg",
             "skills/ma-ru/SKILL.md",
         ):
             archive.add(PLUGIN / name, arcname="package/" + name, recursive=False)
-        for name in ("LICENSE", "NOTICE", "README.md", "docs/marketplaces.md"):
+        for name in ("README.md", *SUPPORT_FILES, *backend_files()):
             archive.add(ROOT / name, arcname="package/" + name, recursive=False)
     return path
 

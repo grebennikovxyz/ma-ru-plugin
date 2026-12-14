@@ -35,6 +35,8 @@ def synchronize(write=False):
         "plugin.json",
         ".codex-plugin/plugin.json",
         ".claude-plugin/plugin.json",
+        "openclaw.plugin.json",
+        "package.json",
     ):
         update(PLUGIN / relative, manifest)
     update(ROOT / "n8n/package.json", manifest)
