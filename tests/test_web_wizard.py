@@ -1,9 +1,32 @@
 import http.client
+import io
 import threading
 from http.server import HTTPServer
+from types import SimpleNamespace
 from urllib.parse import urlencode
 
 from ma_ru import web_wizard
+
+
+def test_rejected_form_consumes_only_declared_body():
+    # Closing a socket with unread POST data may reset it before a Windows
+    # client receives the 403. Exercise the HTTP handler with a complete stream.
+    body = b"pair=test-pair&email=qa%40example.org&password=sample&mode=read"
+    request = io.BytesIO(
+        b"POST / HTTP/1.0\r\nHost: 127.0.0.1:8766\r\nOrigin: https://other.example\r\n"
+        b"Content-Type: application/x-www-form-urlencoded\r\n"
+        + f"Content-Length: {len(body)}\r\n\r\n".encode() + body + b"next"
+    )
+    response = bytearray()
+    connection = SimpleNamespace(
+        settimeout=lambda timeout: None, makefile=lambda *args: request,
+        sendall=response.extend,
+    )
+    # Keep the stream open after the handler finishes so we can inspect it.
+    request.close = lambda: None
+    web_wizard.handler("test-pair")(connection, ("127.0.0.1", 1), SimpleNamespace(server_port=8766))
+    assert response.startswith(b"HTTP/1.0 403") and b"sample" not in response
+    assert request.read() == b"next"
 
 
 def test_phone_form_requires_pairing_and_same_origin(monkeypatch):

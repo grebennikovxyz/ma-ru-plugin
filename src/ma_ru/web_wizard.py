@@ -84,16 +84,23 @@ def handler(pairing_code):
             self.page(200, FORM)
 
         def do_POST(self):
+            # Drain a bounded form body before responding, even for a rejected
+            # request. On Windows closing with unread bytes can reset the socket
+            # before the browser receives the response. Parse only after checks.
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                size = 0
+            body = self.rfile.read(size) if 0 < size <= 4096 else b""
             if not self.allowed() or self.headers.get("Origin") != self.origin:
                 return self.page(403, "Откройте страницу по адресу из терминала.")
             if self.headers.get_content_type() != "application/x-www-form-urlencoded":
                 return self.page(415, "Используйте форму мастера.")
             try:
-                size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 4096:
+                if not body or len(body) != size:
                     raise ValueError
                 fields = parse_qs(
-                    self.rfile.read(size).decode(),
+                    body.decode(),
                     strict_parsing=True,
                     max_num_fields=4,
                 )
