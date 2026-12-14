@@ -5,19 +5,19 @@ import json
 import os
 import re
 import secrets
+import stat
 import time
 import webbrowser
-from getpass import getpass
 from contextlib import closing
+from getpass import getpass
 from pathlib import Path
-import stat
 from tempfile import NamedTemporaryFile
 
+from cryptography.exceptions import InvalidTag
+from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.exceptions import InvalidTag
-from cryptography.fernet import Fernet
 
 from .accounts import Problem
 
@@ -105,6 +105,24 @@ class Pairing:
         db.execute("CREATE TABLE IF NOT EXISTS credential (id INTEGER PRIMARY KEY CHECK(id=1), sealed BLOB)")
         return db
 
+    def key_pair(self):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+        raw = key.private_bytes(
+            serialization.Encoding.DER,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        public = key.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        return self.protect(raw), encode(public)
+
+    def url(self, ticket, public, **options):
+        fragment = {"id": ticket, "key": public, "repo": self.catalog.repo, **options}
+        return f"https://connect.plugins.grebennikov.xyz/{self.catalog.repo}/#" + encode(
+            json.dumps(fragment).encode()
+        )
+
     def begin(self, context=None, oauth_url=""):
         ticket = secrets.token_hex(16)
         now = int(time.time())
@@ -114,26 +132,40 @@ class Pairing:
             db.execute("DELETE FROM completed WHERE expires<=?", (now,))
             if db.execute("SELECT count(*) FROM pairing").fetchone()[0] >= 16:
                 raise Problem("Открыто 16 форм. Завершите подключение или дождитесь истечения ссылки.")
-            key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
-            raw = key.private_bytes(serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
-            db.execute("INSERT INTO pairing VALUES (?,?,?,?)", (ticket, now+600, self.protect(raw),
-                       self.protect(json.dumps(context or {}).encode())))
-        public = key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-        fragment = {"id": ticket, "key": encode(public), "repo": self.catalog.repo}
-        if oauth_url:
-            fragment["oauth"] = oauth_url
+            private, public = self.key_pair()
+            db.execute(
+                "INSERT INTO pairing VALUES (?,?,?,?)",
+                (ticket, now+600, private, self.protect(json.dumps(context or {}).encode())),
+            )
+        options = {"oauth": oauth_url} if oauth_url else {}
         return {"status":"key_required", "guide":self.catalog.guide,
-                "url":f"https://connect.plugins.grebennikov.xyz/{self.catalog.repo}/#" + encode(json.dumps(fragment).encode()),
+                "url":self.url(ticket, public, **options),
                 "expires_in_seconds":600, "next_tool":"finish_plugin_connection",
                 "next":"Откройте ссылку из личного чата. Верните зашифрованный код в исходный чат."}
 
-    def finish(self, code: str):
+    @staticmethod
+    def parse(code):
         match = re.fullmatch(r"GP1\.([a-f0-9]{32})\.([A-Za-z0-9_-]{512})\.([A-Za-z0-9_-]{38,25000})", code)
         if not match:
             raise Problem("Нужен полный код GP1, полученный в персональной форме.")
-        ticket, wrapped, encrypted = match.groups()
-        digest = hashlib.sha256(code.encode()).hexdigest()
+        return match.groups()
+
+    def decrypt(self, private_key, ticket, wrapped, encrypted):
         label = f"{self.catalog.repo}/1:{ticket}".encode()
+        try:
+            private = serialization.load_der_private_key(self.unprotect(private_key), password=None)
+            key = private.decrypt(decode(wrapped), padding.OAEP(padding.MGF1(hashes.SHA256()), hashes.SHA256(), label))
+            data = decode(encrypted)
+            fields = json.loads(AESGCM(key).decrypt(data[:12], data[12:], label))
+            if not isinstance(fields, dict) or not all(isinstance(v,str) and len(v)<=4096 for v in fields.values()):
+                raise ValueError()
+            return fields
+        except (InvalidTag, ValueError, TypeError):
+            raise Problem("Код повреждён. Скопируйте его из исходной формы.") from None
+
+    def finish(self, code: str):
+        ticket, wrapped, encrypted = self.parse(code)
+        digest = hashlib.sha256(code.encode()).hexdigest()
         with closing(self.database()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             now = int(time.time())
@@ -142,15 +174,7 @@ class Pairing:
             row = db.execute("SELECT private,context FROM pairing WHERE id=? AND expires>?", (ticket,now)).fetchone()
             if not row:
                 raise Problem("Ссылка истекла или принадлежит другой установке. Запросите новую.")
-            try:
-                private = serialization.load_der_private_key(self.unprotect(row[0]), password=None)
-                key = private.decrypt(decode(wrapped), padding.OAEP(padding.MGF1(hashes.SHA256()), hashes.SHA256(), label))
-                data = decode(encrypted)
-                fields = json.loads(AESGCM(key).decrypt(data[:12], data[12:], label))
-                if not isinstance(fields, dict) or not all(isinstance(v,str) and len(v)<=4096 for v in fields.values()):
-                    raise ValueError()
-            except (InvalidTag, ValueError, TypeError):
-                raise Problem("Код повреждён. Скопируйте его из исходной формы.") from None
+            fields = self.decrypt(row[0], ticket, wrapped, encrypted)
             # A failed provider check rolls the transaction back and preserves the ticket.
             self.apply(db, json.loads(self.unprotect(row[1])), fields)
             db.execute("DELETE FROM pairing WHERE id=?", (ticket,))
@@ -163,7 +187,7 @@ class Pairing:
             return self.finish(code)
         except Problem as exc:
             return {"status": "connection_failed", "next": f"{exc} {LOCAL_SETUP}"}
-        except Exception:
+        except Exception:  # noqa: BLE001 - redact backend and browser details
             return {
                 "status": "connection_failed",
                 "next": (
@@ -185,7 +209,7 @@ class Pairing:
             code = getpass("Зашифрованный код GP1 из формы: ").strip()
         except Problem:
             raise
-        except Exception:
+        except Exception:  # noqa: BLE001 - redact backend and browser details
             raise Problem(f"Не удалось открыть форму каталога. {LOCAL_SETUP}") from None
         outcome = self.finish_plugin_connection(code)
         if outcome["status"] != "connected":

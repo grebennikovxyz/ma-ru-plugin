@@ -1,17 +1,19 @@
 """Distribution checks and opt-in first-launch reporting for a standalone MCP package."""
-from contextlib import closing
-from datetime import UTC, datetime
-from importlib.metadata import PackageNotFoundError, distribution, version
 import json
 import os
-from pathlib import Path
 import re
 import secrets
 import sqlite3
 import threading
 import time
+from contextlib import closing
+from datetime import UTC, datetime
+from importlib.metadata import PackageNotFoundError, distribution, version
+from pathlib import Path
 from urllib.parse import quote
 from urllib.request import Request, urlopen
+
+from pydantic import StrictBool
 
 from .updates import automatic_enabled, configure
 
@@ -20,6 +22,15 @@ def stable(value):
     if isinstance(value, str) and re.fullmatch(r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}", value):
         return tuple(map(int, value.split(".")))
     return ()
+
+
+def channels_differ(rows):
+    versions = {
+        row["version"]
+        for row in rows
+        if row["component"] == "plugin" and row["version"] and not row["failed"]
+    }
+    return len(versions) > 1
 
 
 class Catalog:
@@ -122,7 +133,9 @@ class Catalog:
         for channel, endpoint, _ in self.sources():
             try:
                 verified = now
-                if channel == "github" and observed_github:
+                if channel == "github" and observed_github is not None:
+                    if not stable(observed_github):
+                        raise ValueError("GitHub release check failed")
                     latest = observed_github
                 else:
                     with urlopen(Request(endpoint, headers={"User-Agent": "GrebennikovPlugins-Update"}), timeout=4) as response:
@@ -173,6 +186,7 @@ class Catalog:
         candidate, _, failed = rows.get(source, (None, None, False))
         available = (stable(candidate) > stable(current)) if not failed and source != "clawhub-skills" and stable(candidate) and stable(current) else None
         return {"installed": current, "installed_from": source, "update_available": available,
+                "channels_differ": channels_differ(result),
                 "automatic": automatic_enabled(), "channels": result, "guide": self.guide}
 
     def notice(self):
@@ -203,9 +217,9 @@ class Catalog:
         except (OSError,sqlite3.Error,RuntimeError):
             return True
 
-    def confirm_installation(self, consent: bool, visit: str = "", channel: str = "unknown") -> dict:
+    def confirm_installation(self, consent: StrictBool, visit: str = "", channel: str = "unknown") -> dict:
         """Report only with explicit user consent and the visit code issued after clicking OK in the catalogue analytics banner. Use consent=false to decline."""
-        if not isinstance(consent, bool):
+        if type(consent) is not bool:
             raise ValueError("Передайте согласие или отказ как логическое значение.")
         with closing(self.database()) as db, db:
             db.execute("BEGIN IMMEDIATE")

@@ -28,7 +28,7 @@ MODENAMES = (
 )
 
 
-def terminal():
+def terminal(*, local_store=False):
     if not sys.stdin.isatty():
         raise Problem("Откройте ma-ru connect --terminal в интерактивном терминале.")
     for n, (title, hint, url) in enumerate(STEPS, 1):
@@ -49,6 +49,7 @@ def terminal():
         email,
         getpass.getpass("Пароль приложения (скрытый ввод): "),
         MODES[int(choice) - 1],
+        **({"local_store": True} if local_store else {}),
     )
     print("Почта подключена.")
 

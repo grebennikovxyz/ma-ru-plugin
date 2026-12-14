@@ -101,3 +101,35 @@ def test_verified_folder_roles_use_mailru_xlist_and_reject_conflicts():
     assert verified_role(client, "spam") == "Нежелательные"
     client.list_folders.return_value = [((rb"\Trash",), b"/", "Другая папка")]
     assert verified_role(client, "trash") is None
+
+
+def test_terminal_local_store_requires_explicit_linux_choice(monkeypatch):
+    import sys
+
+    from ma_ru import cli
+
+    monkeypatch.setattr(wizard.sys.stdin, "isatty", lambda: True)
+    answers = iter(["-", "", "-", "", "test@mail.ru", ""])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    monkeypatch.setattr(wizard.webbrowser, "open", lambda *a: pytest.fail("browser"))
+    monkeypatch.setattr(wizard.getpass, "getpass", lambda _: "fixture")
+    writes = []
+    monkeypatch.setattr(wizard, "connect", lambda *a, **kw: writes.append((a, kw)))
+    monkeypatch.setattr(
+        sys, "argv", ["ma-ru", "connect", "--terminal", "--local-store"]
+    )
+    monkeypatch.setattr(sys, "platform", "linux")
+    cli.main()
+    assert writes == [(("test@mail.ru", "fixture", "read"), {"local_store": True})]
+
+
+def test_connect_masks_third_party_vault_errors_without_falling_back(monkeypatch):
+    def unavailable(account):
+        raise OSError("sensitive-fixture")
+
+    monkeypatch.setattr(transport, "mailbox", lambda account: nullcontext(MagicMock()))
+    monkeypatch.setattr(transport, "save", unavailable)
+    with pytest.raises(accounts.Problem) as error:
+        transport.connect("qa@example.org", "fixture", "read")
+    assert "sensitive-fixture" not in str(error.value)
+    assert accounts.profiles() == []

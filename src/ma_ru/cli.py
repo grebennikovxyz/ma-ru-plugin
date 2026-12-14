@@ -13,10 +13,12 @@ def record_launch():
 
 
 def start_background():
+    from .accounts import retry_vault_cleanup
     from .delivery import recover
     from .updates import start
 
     record_launch()
+    retry_vault_cleanup()
     recover()
     start()
     lazy_cli.ensure_watch()
@@ -46,6 +48,22 @@ def main():
     setup.add_argument(
         "--port", type=int, default=8766, help="Локальный порт веб-мастера"
     )
+    interface.add_argument(
+        "--local", action="store_true", help="Локальный мастер (по умолчанию)"
+    )
+    setup.add_argument(
+        "--local-store",
+        action="store_true",
+        help="Хранить пароль с локальным ключом личного Linux-сервера (с --terminal)",
+    )
+    config = actions.add_parser(
+        "setup-origin", help="HTTPS-адрес личного мастера для подключения из чата"
+    )
+    config.add_argument("origin")
+    actions.add_parser(
+        "cleanup-keys", help="Повторить удаление старых ключей после переподключения"
+    )
+    actions.add_parser("serve-read", help="MCP только для чтения через stdio")
     actions.add_parser("status", help="Подключённые ящики и разрешения")
     check = actions.add_parser(
         "check", help="Проверить список папок и поиск по INBOX без вывода писем"
@@ -57,6 +75,8 @@ def main():
         "--public-origin", required=True, help="Внешний HTTPS-адрес без пути"
     )
     http.add_argument("--port", type=int, default=8765, help="Порт на 127.0.0.1")
+    http.add_argument("--rule-account", help="Ограничить шлюз одним ящиком и правилом")
+    http.add_argument("--rule-id", help="Идентификатор правила для ограниченного шлюза")
     worker = actions.add_parser("deliver", help=argparse.SUPPRESS)
     worker.add_argument("job")
     read = actions.add_parser(
@@ -69,6 +89,11 @@ def main():
     )
     logout.add_argument("account")
     args = cli.parse_args()
+    if args.action == "serve-read":
+        from .readonly import mcp
+
+        mcp.run()
+        return
     try:
         # Connection, status and updates can create the mailbox database before
         # the MCP server is started. Inspect it before dispatching any of them.
@@ -77,12 +102,20 @@ def main():
         if args.action == "updates":
             from . import updates as releases
 
-            value = (
-                releases.configure(args.update_mode == "on")
-                if args.update_mode in ("on", "off")
-                else releases.check(force=args.update_mode == "check")
+            value = releases.status(
+                refresh=args.update_mode == "check",
+                automatic={"on": True, "off": False}.get(args.update_mode),
+                scheduled=args.update_mode is None,
             )
             print(json.dumps(value, ensure_ascii=False, indent=2))
+        elif args.action == "setup-origin":
+            from .chat_setup import configure
+
+            configure(args.origin)
+        elif args.action == "cleanup-keys":
+            from .accounts import retry_vault_cleanup
+
+            print(json.dumps({"cleanup_pending": retry_vault_cleanup()}))
         elif args.action == "lazy":
             lazy_cli.dispatch(args)
         elif args.action in {"serve", "serve-http"}:
@@ -91,7 +124,12 @@ def main():
 
                 if not 1 <= args.port <= 65535:
                     raise Problem("Укажите порт от 1 до 65535.")
-                serve(args.public_origin, args.port)
+                serve(
+                    args.public_origin,
+                    args.port,
+                    rule_account=args.rule_account,
+                    rule_id=args.rule_id,
+                )
             else:
                 from .server import mcp
 
@@ -133,6 +171,14 @@ def main():
                 "Локальный доступ отключён. Для отзыва пароля удалите его на",
                 wizard.PASSWORDS,
             )
+        elif args.local_store:
+            import sys
+
+            if not args.terminal or sys.platform != "linux":
+                raise Problem(
+                    "Для --local-store нужен --terminal на личном сервере Linux."
+                )
+            wizard.terminal(local_store=True)
         elif args.web:
             from .web_wizard import serve
 

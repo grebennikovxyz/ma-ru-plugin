@@ -49,7 +49,7 @@ def outgoing(account):
         ) from None
 
 
-def connect(email, password, mode):
+def verify(email, password, mode):
     if mode not in MODES:
         raise Problem("Выберите режим доступа.")
     email = address(email).lower()
@@ -69,11 +69,21 @@ def connect(email, password, mode):
     if mode == "send":
         with outgoing(account):
             pass
-    from keyring.errors import KeyringError
+    return account
 
+
+def store_verified(account, **options):
     try:
-        save(account)
-    except KeyringError:
+        return save(account, **options)
+    except Problem:
+        raise
+    except Exception:  # noqa: BLE001 - keyring plugins may include secrets in errors
         raise Problem(
-            "Вход проверен. Разблокируйте системное хранилище паролей пользователя и повторите подключение."
+            "Вход проверен. Проверьте системное хранилище паролей и повторите подключение. "
+            "На личном сервере Linux доступен ma-ru connect --terminal --local-store."
         ) from None
+
+
+def connect(email, password, mode, *, local_store=False):
+    account = verify(email, password, mode)
+    return store_verified(account, **({"local_store": True} if local_store else {}))
