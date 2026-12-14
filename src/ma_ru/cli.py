@@ -5,13 +5,18 @@ from . import lazy_cli, wizard
 from .accounts import Problem, forget, profiles
 
 
+def record_launch():
+    from .accounts import DATA
+    from .plugin_catalog import catalog
+
+    catalog.record_launch((DATA / "mail.sqlite3").exists())
+
+
 def start_background():
     from .delivery import recover
     from .updates import start
 
-    from .accounts import DATA
-    from .plugin_catalog import catalog
-    catalog.record_launch((DATA / "mail.sqlite3").exists())
+    record_launch()
     recover()
     start()
     lazy_cli.ensure_watch()
@@ -30,6 +35,9 @@ def main():
     setup = actions.add_parser("connect", help="Мастер подключения")
     interface = setup.add_mutually_exclusive_group()
     interface.add_argument("--terminal", action="store_true", help="Текстовый мастер")
+    interface.add_argument(
+        "--catalog", action="store_true", help="Персональная форма каталога с кодом GP1"
+    )
     interface.add_argument(
         "--web",
         action="store_true",
@@ -62,12 +70,13 @@ def main():
     logout.add_argument("account")
     args = cli.parse_args()
     try:
+        # Connection, status and updates can create the mailbox database before
+        # the MCP server is started. Inspect it before dispatching any of them.
+        if args.action not in {"serve", "serve-http", "deliver"}:
+            record_launch()
         if args.action == "updates":
             from . import updates as releases
 
-            if args.update_mode in ("on", "off"):
-                from .plugin_catalog import catalog
-                catalog.check_plugin_updates(refresh=False, automatic=args.update_mode == "on")
             value = (
                 releases.configure(args.update_mode == "on")
                 if args.update_mode in ("on", "off")
@@ -132,9 +141,20 @@ def main():
             serve(args.port)
         elif args.terminal:
             wizard.terminal()
-        else:
+        elif args.catalog:
             from .connect_browser import session
+
             session.interactive()
+        else:
+            try:
+                import tkinter
+            except ImportError:
+                wizard.terminal()
+            else:
+                try:
+                    wizard.window()
+                except tkinter.TclError:
+                    wizard.terminal()
     except Problem as exc:
         cli.exit(1, f"{exc}\n")
 

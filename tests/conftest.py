@@ -16,6 +16,8 @@ EMAIL = "qa@example.org"
 @pytest.fixture(autouse=True)
 def local_database(tmp_path, monkeypatch):
     monkeypatch.setattr(accounts, "DATA", tmp_path)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setattr(delivery, "spawn", lambda job: None)
     monkeypatch.setattr(delivery, "mailbox", lambda acc: server.mailbox(acc))
 

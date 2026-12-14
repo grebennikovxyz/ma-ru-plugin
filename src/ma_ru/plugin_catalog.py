@@ -13,6 +13,8 @@ import time
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from .updates import automatic_enabled, configure
+
 
 def stable(value):
     if isinstance(value, str) and re.fullmatch(r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}", value):
@@ -57,7 +59,7 @@ class Catalog:
             with closing(self.database()) as db, db:
                 db.execute("INSERT OR IGNORE INTO preferences VALUES ('first_launch',?)",
                            ("upgrade" if prior_state else "new",))
-        except (OSError, sqlite3.Error):
+        except (OSError, sqlite3.Error, RuntimeError):
             pass
 
     def sources(self):
@@ -108,11 +110,13 @@ class Catalog:
         return "unknown"
 
     def refresh(self, force, observed_github=None):
+        if not force and not automatic_enabled():
+            return
         now = int(time.time())
         with closing(self.database()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             prefs = dict(db.execute("SELECT name,value FROM preferences"))
-            if not force and (prefs.get("automatic", "on") == "off" or now - int(prefs.get("attempt", "0")) < 86400):
+            if not force and now - int(prefs.get("attempt", "0")) < 86400:
                 return
             db.execute("INSERT OR REPLACE INTO preferences VALUES ('attempt',?)", (str(now),))
         for channel, endpoint, _ in self.sources():
@@ -147,12 +151,13 @@ class Catalog:
         channels = {key: url for key, _, url in self.sources()}
         if channel and channel not in (*channels, "unknown"):
             raise ValueError("Выберите канал из списка: " + ", ".join(channels))
-        with closing(self.database()) as db, db:
-            if channel:
+        if channel:
+            with closing(self.database()) as db, db:
                 db.execute("INSERT OR REPLACE INTO preferences VALUES ('channel',?)", (channel,))
-            if automatic is not None:
-                db.execute("INSERT OR REPLACE INTO preferences VALUES ('automatic',?)", ("on" if automatic else "off",))
-        if refresh:
+        if automatic is not None:
+            configure(automatic)
+        # An opt-out must finish locally even if the client omitted refresh.
+        if refresh and automatic is not False:
             self.refresh(True)
         with closing(self.database()) as db:
             prefs = dict(db.execute("SELECT name,value FROM preferences"))
@@ -168,7 +173,7 @@ class Catalog:
         candidate, _, failed = rows.get(source, (None, None, False))
         available = (stable(candidate) > stable(current)) if not failed and source != "clawhub-skills" and stable(candidate) and stable(current) else None
         return {"installed": current, "installed_from": source, "update_available": available,
-                "automatic": prefs.get("automatic", "on") == "on", "channels": result, "guide": self.guide}
+                "automatic": automatic_enabled(), "channels": result, "guide": self.guide}
 
     def notice(self):
         try:
@@ -194,24 +199,31 @@ class Catalog:
         try:
             with closing(self.database()) as db:
                 prefs = dict(db.execute("SELECT name,value FROM preferences"))
-            return prefs.get("automatic","on") == "on" and self.source(prefs) == "unknown"
+            return automatic_enabled() and self.source(prefs) == "unknown"
         except (OSError,sqlite3.Error,RuntimeError):
             return True
 
     def confirm_installation(self, consent: bool, visit: str = "", channel: str = "unknown") -> dict:
         """Report only with explicit user consent and the visit code issued after clicking OK in the catalogue analytics banner. Use consent=false to decline."""
-        if not re.fullmatch(r"(?:[a-f0-9]{32})?", visit) or channel not in ("unknown","github","clawhub","plugin-creator"):
-            raise ValueError("Проверьте код визита и выбранный канал установки.")
+        if not isinstance(consent, bool):
+            raise ValueError("Передайте согласие или отказ как логическое значение.")
         with closing(self.database()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             prefs = dict(db.execute("SELECT name,value FROM preferences"))
+            if not consent:
+                db.execute("INSERT OR REPLACE INTO preferences VALUES ('consent','no')")
+                return {"status": "declined"}
             if prefs.get("reported") == "yes":
                 return {"status": "already_reported"}
             if prefs.get("first_launch") != "new":
                 return {"status":"existing_or_unknown_install"}
-            if not consent:
-                db.execute("INSERT OR REPLACE INTO preferences VALUES ('consent','no')")
-                return {"status": "declined"}
+            channel = {
+                "github-marketplace": "github",
+                "clawhub-plugins": "clawhub",
+                "clawhub-skills": "clawhub",
+            }.get(channel, channel)
+            if not re.fullmatch(r"(?:[a-f0-9]{32})?", visit) or channel not in ("unknown","github","clawhub","plugin-creator"):
+                raise ValueError("Проверьте код визита и выбранный канал установки.")
             if not visit:
                 return {"status":"visit_required", "guide":self.guide,
                         "message":"Для добровольной статистики нажмите «ОК» в баннере каталога и получите код визита. Без него сведения об установке не отправляются."}

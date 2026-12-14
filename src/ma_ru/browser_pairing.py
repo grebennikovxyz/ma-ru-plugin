@@ -19,6 +19,10 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
 from cryptography.fernet import Fernet
 
+from .accounts import Problem
+
+LOCAL_SETUP = "Для локальной настройки запустите ma-ru connect или ma-ru connect --terminal."
+
 
 def encode(raw):
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
@@ -109,7 +113,7 @@ class Pairing:
             db.execute("DELETE FROM pairing WHERE expires<=?", (now,))
             db.execute("DELETE FROM completed WHERE expires<=?", (now,))
             if db.execute("SELECT count(*) FROM pairing").fetchone()[0] >= 16:
-                raise ValueError("Открыто 16 форм. Завершите подключение или дождитесь истечения ссылки.")
+                raise Problem("Открыто 16 форм. Завершите подключение или дождитесь истечения ссылки.")
             key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
             raw = key.private_bytes(serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
             db.execute("INSERT INTO pairing VALUES (?,?,?,?)", (ticket, now+600, self.protect(raw),
@@ -126,7 +130,7 @@ class Pairing:
     def finish(self, code: str):
         match = re.fullmatch(r"GP1\.([a-f0-9]{32})\.([A-Za-z0-9_-]{512})\.([A-Za-z0-9_-]{38,25000})", code)
         if not match:
-            raise ValueError("Нужен полный код GP1, полученный в персональной форме.")
+            raise Problem("Нужен полный код GP1, полученный в персональной форме.")
         ticket, wrapped, encrypted = match.groups()
         digest = hashlib.sha256(code.encode()).hexdigest()
         label = f"{self.catalog.repo}/1:{ticket}".encode()
@@ -137,7 +141,7 @@ class Pairing:
                 return {"status":"connected"}
             row = db.execute("SELECT private,context FROM pairing WHERE id=? AND expires>?", (ticket,now)).fetchone()
             if not row:
-                raise ValueError("Ссылка истекла или принадлежит другой установке. Запросите новую.")
+                raise Problem("Ссылка истекла или принадлежит другой установке. Запросите новую.")
             try:
                 private = serialization.load_der_private_key(self.unprotect(row[0]), password=None)
                 key = private.decrypt(decode(wrapped), padding.OAEP(padding.MGF1(hashes.SHA256()), hashes.SHA256(), label))
@@ -146,7 +150,7 @@ class Pairing:
                 if not isinstance(fields, dict) or not all(isinstance(v,str) and len(v)<=4096 for v in fields.values()):
                     raise ValueError()
             except (InvalidTag, ValueError, TypeError):
-                raise ValueError("Код повреждён. Скопируйте его из исходной формы.") from None
+                raise Problem("Код повреждён. Скопируйте его из исходной формы.") from None
             # A failed provider check rolls the transaction back and preserves the ticket.
             self.apply(db, json.loads(self.unprotect(row[1])), fields)
             db.execute("DELETE FROM pairing WHERE id=?", (ticket,))
@@ -157,18 +161,33 @@ class Pairing:
         """Accept the encrypted GP1 code from this session's personal form."""
         try:
             return self.finish(code)
+        except Problem as exc:
+            return {"status": "connection_failed", "next": f"{exc} {LOCAL_SETUP}"}
         except Exception:
-            return {"status":"connection_failed", "next":"Проверьте исходную установку, срок ссылки, права и хранилище. При временном сбое повторите с тем же кодом."}
+            return {
+                "status": "connection_failed",
+                "next": (
+                    "Проверьте код GP1, срок ссылки и хранилище. "
+                    f"При временном сбое повторите с тем же кодом. {LOCAL_SETUP}"
+                ),
+            }
 
     def interactive(self, begin=None):
-        print("Инструкция:", self.catalog.guide)
-        webbrowser.open(self.catalog.guide)
-        input("Подготовьте кабинет провайдера, затем нажмите Enter для короткого сеанса. ")
-        result = (begin or self.begin)()
-        if "url" not in result:
-            print(result.get("message", result.get("command", result["status"])))
-            return
-        print("Персональная ссылка:", result["url"])
-        webbrowser.open(result["url"])
-        code = getpass("Зашифрованный код GP1 из формы: ").strip()
-        print(self.finish_plugin_connection(code)["status"])
+        try:
+            print("Инструкция:", self.catalog.guide)
+            webbrowser.open(self.catalog.guide)
+            input("Подготовьте кабинет провайдера, затем нажмите Enter для короткого сеанса. ")
+            result = (begin or self.begin)()
+            if not result.get("url"):
+                raise Problem(f"Не удалось создать персональную ссылку. {LOCAL_SETUP}")
+            print("Персональная ссылка:", result["url"])
+            webbrowser.open(result["url"])
+            code = getpass("Зашифрованный код GP1 из формы: ").strip()
+        except Problem:
+            raise
+        except Exception:
+            raise Problem(f"Не удалось открыть форму каталога. {LOCAL_SETUP}") from None
+        outcome = self.finish_plugin_connection(code)
+        if outcome["status"] != "connected":
+            raise Problem(outcome["next"])
+        print("Почта подключена.")

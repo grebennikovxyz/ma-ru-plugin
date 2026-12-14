@@ -117,6 +117,11 @@ def start():
     threading.Thread(target=background, name="ma-ru-updates", daemon=True).start()
 
 
+def automatic_enabled():
+    with database() as db:
+        return bool(row(db)["enabled"])
+
+
 def configure(enabled):
     with database() as db:
         row(db)

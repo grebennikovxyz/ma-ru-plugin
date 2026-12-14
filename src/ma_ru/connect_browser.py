@@ -1,4 +1,5 @@
-from .browser_pairing import Pairing
+from .accounts import Problem
+from .browser_pairing import LOCAL_SETUP, Pairing
 from .plugin_catalog import catalog
 from .transport import connect
 
@@ -12,4 +13,12 @@ session = Pairing(catalog, apply)
 
 def begin_plugin_connection() -> dict:
     """Open a private browser session to connect a Mail.ru mailbox."""
-    return session.begin()
+    try:
+        return session.begin()
+    except Problem as exc:
+        return {"status": "connection_failed", "next": f"{exc} {LOCAL_SETUP}"}
+    except Exception:
+        return {
+            "status": "connection_failed",
+            "next": f"Проверьте доступ к хранилищу. {LOCAL_SETUP}",
+        }

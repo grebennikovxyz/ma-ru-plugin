@@ -32,6 +32,7 @@ async def verify(folder):
         params = StdioServerParameters(
             command=str(command),
             args=["-I", "-B", "-c", bootstrap, str(folder / "qa-data"), "serve"],
+            env={"LOCALAPPDATA": str(folder / "qa-data"), "XDG_STATE_HOME": str(folder / "qa-data")},
         )
         async with stdio_client(params) as (r, w), ClientSession(r, w) as session:
             await session.initialize()
