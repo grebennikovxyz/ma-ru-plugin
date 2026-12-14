@@ -3,6 +3,43 @@ import pytest
 from ma_ru import accounts, folders, mail, routing, server
 
 
+@pytest.mark.parametrize("operation", ["feed", "overview", "ack"])
+def test_folder_revocation_during_imap_prevents_return_or_ack(
+    env, monkeypatch, operation
+):
+    account, box = env
+    box.add()
+    if operation == "ack":
+        receipt = server.poll_new(account.email, "work", include_existing=True)[
+            "receipt"
+        ]
+    name = "search" if operation == "ack" else "fetch"
+    original = getattr(box, name)
+
+    def revoke(*args):
+        result = original(*args)
+        folders.update(account.email, "INBOX", "/", "blocked", None)
+        return result
+
+    with monkeypatch.context() as change:
+        change.setattr(box, name, revoke)
+        if operation == "overview":
+            result = server.mailbox_overview(
+                scopes=[server.MailboxScope(account=account.email, folders=["INBOX"])]
+            )
+            row = result["mailboxes"][0]["folders"][0]
+            assert "error" in row and "messages" not in row
+        elif operation == "feed":
+            with pytest.raises(accounts.Problem):
+                server.poll_new(account.email, "work", include_existing=True)
+        else:
+            with pytest.raises(accounts.Problem):
+                server.acknowledge_batch(account.email, "work", receipt)
+    if operation == "ack":
+        folders.update(account.email, "INBOX", "/", "inherit", "blocked")
+        assert server.poll_new(account.email, "work")["receipt"] == receipt
+
+
 def test_receipt_records_exact_uids_and_requires_explicit_missing_decision(env):
     account, box = env
     for _ in range(4):

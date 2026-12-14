@@ -425,6 +425,43 @@ def test_approval_rechecks_star_and_binds_page_after_click(inbox):
     )
 
 
+@pytest.mark.parametrize("changed", ["connection", "run"])
+def test_approval_cannot_outlive_its_connection_or_queue_entry(inbox, changed):
+    from types import SimpleNamespace
+
+    acc, box, rules = inbox
+    rules.confirm_trash = True
+    store.save(acc.email, rules)
+    box.message(1)
+
+    async def advertisement(items):
+        return {
+            "decisions": [
+                {"id": items[0].id, "kind": "advertisement", "reason": "Sale"}
+            ]
+        }
+
+    run = asyncio.run(worker.run({acc.email: rules}, advertisement))["run"]
+
+    async def click(prompt, schema):
+        if changed == "connection":
+            worker.accounts.save(acc)
+        else:
+            with store.db() as db:
+                db.execute("UPDATE lazy_queue SET run='other' WHERE run=?", (run,))
+        return SimpleNamespace(
+            action="accept", data=schema(confirmation=prompt.splitlines()[-1])
+        )
+
+    ctx = SimpleNamespace(elicit=click)
+    if changed == "connection":
+        with pytest.raises(worker.Problem, match="Подключение"):
+            asyncio.run(worker.confirm_trash(acc.email, run, 100, ctx))
+    else:
+        assert not asyncio.run(worker.confirm_trash(acc.email, run, 100, ctx))["moved"]
+    assert not box.moves
+
+
 def test_manual_mcp_sampling_proposes_instead_of_moving(inbox):
     from types import SimpleNamespace
 

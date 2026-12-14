@@ -3,7 +3,7 @@ import secrets
 
 from .accounts import Problem, connection_id, database
 from .folders import active, allow, catalog, check_blocked_roots
-from .mail import summaries
+from .mail import Ref, summaries
 
 
 def ensure_schema(db):
@@ -125,7 +125,17 @@ def _check_validity(validity, current):
         )
 
 
-def poll(client, account, folder, name, limit, include_existing, *, recovering=False):
+def poll(
+    client,
+    account,
+    folder,
+    name,
+    limit,
+    include_existing,
+    *,
+    recovering=False,
+    refs_only=False,
+):
     allow(account.email, folder, client)
     info = client.select_folder(folder, readonly=True)
     validity, ceiling = info[b"UIDVALIDITY"], info[b"UIDNEXT"] - 1
@@ -194,7 +204,20 @@ def poll(client, account, folder, name, limit, include_existing, *, recovering=F
                 (*key, receipt, encoded, encoded, legacy_gap),
             )
     requested = sorted(set(expected).intersection(visible))
-    messages = summaries(client, account, folder, validity, requested)
+    if refs_only:
+        # Rules read each selected message directly. Producing previews here
+        # would also learn contacts and export memory from unrelated messages.
+        messages = [
+            {
+                "ref": Ref(
+                    account=account.email, folder=folder, validity=validity, uid=uid
+                ).model_dump()
+            }
+            for uid in requested
+        ]
+    else:
+        messages = summaries(client, account, folder, validity, requested)
+    require_active(client, account, folder)
     missing = sorted(set(expected) - {m["ref"]["uid"] for m in messages})
     if receipt:
         with database() as db:
@@ -243,6 +266,7 @@ def acknowledge(
     info = client.select_folder(folder, readonly=True)
     _check_validity(row["validity"], info[b"UIDVALIDITY"])
     visible = set(_ids(client, row["position"] + 1, row["batch_end"]))
+    require_active(client, account, folder)
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         connection_id(account)

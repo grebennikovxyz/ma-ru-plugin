@@ -627,6 +627,11 @@ def digest(email, run_id=None, offset=0, limit=20):
     return lazy_store.digest(acc.email, permitted, run_id, offset, limit)
 
 
+def _awaiting_confirmation(db, row):
+    current = db.execute("SELECT * FROM lazy_queue WHERE id=?", (row["id"],)).fetchone()
+    return current is not None and dict(current) == row
+
+
 async def confirm_trash(account, run_id, limit, ctx):
     """Bind owner approval to this page, then repeat eligibility checks before moving."""
     acc = accounts.current(account, "organize")
@@ -674,11 +679,7 @@ async def confirm_trash(account, run_id, limit, ctx):
                 candidates.append(row)
             else:
                 with lazy_store.policy_lock(), lazy_store.db() as db:
-                    pending = db.execute(
-                        "SELECT 1 FROM lazy_queue WHERE id=? AND state='awaiting_trash'",
-                        (row["id"],),
-                    ).fetchone()
-                    if pending:
+                    if _awaiting_confirmation(db, row):
                         lazy_store.finish_item(
                             row["id"], "stale", "Исходное письмо перемещено"
                         )
@@ -686,16 +687,19 @@ async def confirm_trash(account, run_id, limit, ctx):
             return {"run": run_id, "moved": 0}
     digest_id = await removal.confirm_snapshot(ctx, acc.email, dest, snapshot)
     moved = 0
+
+    def still_connected():
+        accounts.connection_id(acc)
+        return True
+
     with lazy_store.policy_lock():
+        still_connected()
         if lazy_store.policies().get(acc.email) != rules:
             raise Problem("Правила изменились. Откройте дайджест заново.")
         history = lazy_mail.History()
         for row in candidates:
             with lazy_store.db() as db:
-                if not db.execute(
-                    "SELECT 1 FROM lazy_queue WHERE id=? AND state='awaiting_trash'",
-                    (row["id"],),
-                ).fetchone():
+                if not _awaiting_confirmation(db, row):
                     continue
             item = lazy_mail.Decision(
                 "trash", row["reason"], row["subject"], mid=row["mid"]
@@ -707,7 +711,7 @@ async def confirm_trash(account, run_id, limit, ctx):
                 item,
                 "trash",
                 row["reason"],
-                lambda: True,
+                still_connected,
                 confirmed_dest=dest,
             )
             with lazy_store.db() as db:

@@ -153,6 +153,7 @@ def route(
     *,
     check=None,
     include_inline=False,
+    calendar_ref=None,
 ):
     if not folder.startswith(("/", "disk:/")):
         raise Problem("Укажите полный путь к папке на Диске.")
@@ -205,6 +206,9 @@ def route(
             [deadline.account.lower(), deadline.calendar_id], ensure_ascii=False
         )
         links = [entry["url"] for entry, _ in plans]
+        # A rule may disclose only its approved folder, even after a move.
+        # Keep the original reference in the UUID calculation for retries.
+        shown = calendar_ref or origin
         result["calendar_request"] = {
             "account": deadline.account,
             "calendar_id": deadline.calendar_id,
@@ -215,7 +219,7 @@ def route(
                 "start": deadline.start,
                 "end": deadline.end,
                 "description": "\n".join(
-                    [f"{origin.account} · {origin.folder} · UID {origin.uid}", *links]
+                    [f"{shown.account} · {shown.folder} · UID {shown.uid}", *links]
                 )[:60000],
             },
         }

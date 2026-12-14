@@ -14,6 +14,17 @@ def test_known_reply_similar_domain_and_account_isolation(env):
     acc, box = env
     roles(box)
     message(box, acc, "Sent", "buyer@printing.example", 1)
+    assert not server.resolve_recipient(acc.email, "buyer@printing.example")["matches"][
+        0
+    ]["trusted"]
+    verified = consent()
+    verified.elicit.return_value = SimpleNamespace(
+        action="accept", data=SimpleNamespace(trust_address=True)
+    )
+    asyncio.run(
+        server.set_contact_alias(acc.email, "buyer@printing.example", "Иван", verified)
+    )
+    verified.elicit.assert_called_once()
     original = message(box, acc, "INBOX", "buyer@printing.example", 2, True)
     ref = mail.Ref(**server.prepare_reply(original, "Ответ")["ref"])
     ctx = consent()

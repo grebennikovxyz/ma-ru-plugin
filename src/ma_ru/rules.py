@@ -196,6 +196,7 @@ def activate(client, account, rule_id):
         key = account.email, folder, "rule:" + rule_id
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
+            connection_id(account)
             db.execute(
                 "INSERT OR IGNORE INTO feeds VALUES (?,?,?,?,?,NULL,NULL)",
                 (
@@ -223,6 +224,8 @@ def activate(client, account, rule_id):
 
 def _process(client, account, settings, ref, decision=None, check=None):
     raw = mail.raw_bytes(client, ref, account)
+    feeds.require_active(client, account, settings.folder)
+    connection_id(account)
     msg = mail.PARSER.parsebytes(raw)
     if settings.sender:
         senders = [a.casefold() for _, a in getaddresses(msg.get_all("From", []))]
@@ -252,6 +255,7 @@ def _process(client, account, settings, ref, decision=None, check=None):
         deadline,
         digest,
         check=check,
+        calendar_ref=ref,
     )
     state = "filtered"
     if result["matched"]:
@@ -330,7 +334,13 @@ def run(client, account, rule_id, limit, receipt, decisions):
                             "Решение для календаря уже сохранено. Сверьте событие и повторите прежнее решение."
                         )
         page = feeds.poll(
-            client, account, settings.folder, feed, limit, settings.include_existing
+            client,
+            account,
+            settings.folder,
+            feed,
+            limit,
+            settings.include_existing,
+            refs_only=True,
         )
         items = []
         for header in page.pop("messages"):

@@ -137,6 +137,50 @@ def test_owner_calendar_skip_cannot_be_overridden_on_retry(env, quote, disk):
     assert server.acknowledge_routing_rule(account.email, rule_id, receipt)["advanced"]
 
 
+def test_rule_without_match_does_not_learn_contacts_or_refresh_exports(
+    env, monkeypatch
+):
+    account, box = env
+    box.add(subject="not an order")
+    exports = []
+    monkeypatch.setattr(
+        server.knowledge, "refresh_export", lambda *args: exports.append(1)
+    )
+    rule_id = server.save_routing_rule(account.email, settings(False))["rule_id"]
+    active(account.email, rule_id)
+    page = server.run_routing_rule(account.email, rule_id)
+    assert page["items"][0]["state"] == "filtered"
+    assert server.acknowledge_routing_rule(account.email, rule_id, page["receipt"])[
+        "advanced"
+    ]
+    assert not exports
+    with accounts.database() as db:
+        assert not db.execute("SELECT 1 FROM observed_uids").fetchone()
+        assert not db.execute("SELECT 1 FROM contact_evidence").fetchone()
+
+
+def test_calendar_rule_cannot_disclose_previous_folder_or_uid(env, quote, disk):
+    account, box = env
+    ref, deadline = quote
+    box.data["Private"] = {17: box.data["INBOX"][1]}
+    previous = ref.model_copy(update={"folder": "Private", "uid": 17})
+    initial = server.route_attachments(previous, "42", "/В работу", [], False, deadline)
+    folders.update(account.email, "Private", "/", "skip", None)
+    rule_id = server.save_routing_rule(account.email, settings())["rule_id"]
+    active(account.email, rule_id)
+    page = server.run_routing_rule(account.email, rule_id)
+    choice = server.rules.Decision(uid=1, start=deadline.start, end=deadline.end)
+    result = server.run_routing_rule(
+        account.email, rule_id, receipt=page["receipt"], decisions=[choice]
+    )
+    request = result["items"][0]["calendar_request"]
+    assert request["request_id"] == initial["calendar_request"]["request_id"]
+    assert (
+        request["event"]["description"].splitlines()[0]
+        == f"{account.email} · INBOX · UID 1"
+    )
+
+
 def test_rule_starts_at_activation_pauses_and_masks_closed_folder(env, quote, disk):
     account, box = env
     _, files = disk

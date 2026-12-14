@@ -481,6 +481,9 @@ def summaries(client, account, folder, validity, uids):
     attach_local_labels(account.email, result)
     if not READ_ONLY.get():
         knowledge.refresh_export(client, account)
+    folder_policy.allow(account.email, folder, client)
+    if registered or account.revision is not None:
+        connection_id(account)
     return result
 
 

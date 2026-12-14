@@ -134,7 +134,10 @@ def test_manifest_stdio_handshake(tmp_path):
                 "export_mail_memory",
                 "version_status",
             } <= by_name.keys()
-            assert by_name["read_message"].annotations.readOnlyHint
+            # Full mode can learn contacts from a read. Only serve-read disables this.
+            assert not by_name["read_message"].annotations.readOnlyHint
+            assert not by_name["read_message"].annotations.destructiveHint
+            assert by_name["search_message_ids"].annotations.readOnlyHint
             assert manifest["interface"]["displayName"] == "Ma-Ru"
             assert (bundle / manifest["interface"]["composerIcon"]).is_file()
             assert not by_name["send_email"].annotations.readOnlyHint
