@@ -84,6 +84,10 @@ class History:
     complete: bool = False
     malformed: bool = False
 
+    def snapshot(self):
+        with self.lock:
+            return self.folder, self.validity, self.next_uid, self.complete
+
     def protection(self, client, account, rules, participants, msg):
         with self.lock:
             try:
@@ -103,8 +107,6 @@ class History:
         self.complete = False
         if not rules.sent:
             return
-        # A name guessed by IMAPClient, or the first of two Sent folders, cannot
-        # establish that we have checked the owner's history.
         folder = folders.verified_role(client, "sent")
         if not folder:
             return

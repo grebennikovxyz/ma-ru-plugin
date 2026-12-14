@@ -2,6 +2,7 @@ import base64
 import hashlib
 import re
 import time
+from contextvars import ContextVar
 from datetime import date
 from email import policy
 from email.parser import BytesParser
@@ -11,7 +12,7 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import folders as folder_policy
-from .accounts import Problem, database
+from .accounts import Problem, connection_id, database
 
 Short = Annotated[
     str, Field(min_length=1, max_length=512, pattern=r"^[^\x00-\x1f\x7f]+$")
@@ -23,6 +24,7 @@ HEADER = b"BODY[HEADER.FIELDS (DATE FROM TO CC REPLY-TO SUBJECT MESSAGE-ID REFER
 HEADER_PEEK = HEADER.replace(b"BODY[", b"BODY.PEEK[").decode()
 THREAD_BATCH = 600
 PARSER = BytesParser(policy=policy.default)
+READ_ONLY = ContextVar("ma_ru_read_only", default=False)
 
 
 class Ref(BaseModel):
@@ -143,7 +145,7 @@ def checked_folder(client, ref, account, write=False):
 
 
 def fetched_headers(row):
-    # Each FETCH requests one header section. Servers may reorder its field names.
+    # Each FETCH requests one header section. IMAP servers may reorder its field names.
     raw = next(
         (v for k, v in row.items() if k.startswith(b"BODY[HEADER.FIELDS (")), None
     )
@@ -160,7 +162,7 @@ def uid_pages(client, ceiling, criteria, start=1):
 
 
 def identifier_rows(client, uids):
-    """Some servers reject UID SEARCH HEADER. Only fetch identifier headers."""
+    """IMAP servers may reject UID SEARCH HEADER. Only fetch identifier headers."""
     section = "BODY.PEEK[HEADER.FIELDS (MESSAGE-ID IN-REPLY-TO REFERENCES)]"
     for batch in batched(uids, 60):
         lo, hi = min(batch), max(batch)
@@ -192,8 +194,11 @@ def newest_uids(client, ceiling, criteria):
         )
 
 
-def matching_uids(client, account, folder, validity, filters, before=None):
-    info = client.select_folder(folder, readonly=True)
+def matching_uids(
+    client, account, folder, validity, filters, before=None, *, info=None
+):
+    if info is None:
+        info = client.select_folder(folder, readonly=True)
     if info[b"UIDVALIDITY"] != validity:
         raise Problem("Папка изменилась. Повторите поиск.")
     ceiling = min(info[b"UIDNEXT"], before or info[b"UIDNEXT"])
@@ -260,23 +265,24 @@ def by_identity(
         digest = header_hash(value if value.startswith("<") else f"<{value}>")
     budget = 2 * THREAD_BATCH
     for batch in batched(uids, 2 * THREAD_BATCH):
-        cached, indexed, remaining = indexed_headers(
-            client, account, folder, validity, batch, budget
-        )
-        if remaining:
-            raise Problem(
-                f"Продолжается точный поиск. Осталось проверить не менее {remaining} заголовков в папке. Повторите вызов с теми же параметрами."
+        # A local label is bound to this folder, validity and UID only.
+        # Message-ID hashes shared by copies are never authorization to match.
+        if digest:
+            cached, indexed, remaining = indexed_headers(
+                client, account, folder, validity, batch, budget
             )
-        budget -= indexed
+            if remaining:
+                raise Problem(
+                    f"Продолжается точный поиск. Осталось проверить не менее {remaining} заголовков в папке. Повторите вызов с теми же параметрами."
+                )
+            budget -= indexed
         flags = client.get_flags(batch) if identities and server_flag else {}
         for uid in batch:
-            mid = cached.get(uid, "").partition(" ")[0]
-            if digest and mid != digest:
+            if digest and cached.get(uid, "").partition(" ")[0] != digest:
                 continue
             if (
                 identities
-                and tag_identity(mid, folder, validity, uid) not in identities
-                and tag_identity(None, folder, validity, uid) not in identities
+                and tag_identity(folder, validity, uid) not in identities
                 and (
                     not server_flag
                     or server_flag.lower().encode()
@@ -285,6 +291,30 @@ def by_identity(
             ):
                 continue
             yield uid
+
+
+def header_hash(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def tag_identity(folder, validity, uid):
+    return f"uid:{validity}:{uid}:{folder}"
+
+
+def local_labels(email, identities):
+    keys = list(set(identities))
+    if not keys:
+        return {}
+    with database() as db:
+        slots = ",".join("?" for _ in keys)
+        rows = db.execute(
+            f"SELECT identity,flag FROM local_tags WHERE email=? AND identity IN ({slots}) ORDER BY flag",
+            [email, *keys],
+        )
+        by_key = {}
+        for key, flag in rows:
+            by_key.setdefault(key, []).append(label_name(flag.encode()))
+    return by_key
 
 
 def filename_parameter(attributes):
@@ -326,7 +356,13 @@ def has_attachment(structure, name=None, mime=None):
         filename = filename_parameter(params)
     attached = (
         filename is not None
-        or (kind, subtype) == ("message", "rfc822")
+        or kind == "message"
+        or (
+            not multipart
+            and kind != "text"
+            and not structure[3]
+            and not (disposition and disposition[0].upper() == b"INLINE")
+        )
         or (disposition and disposition[0].upper() == b"ATTACHMENT")
     )
     if (
@@ -335,7 +371,12 @@ def has_attachment(structure, name=None, mime=None):
         and (not name or name.casefold() in (filename or "").casefold())
     ):
         return True
-    return multipart and any(has_attachment(part, name, mime) for part in structure[0])
+    # Match numbered_parts: never descend into attached messages or containers.
+    return bool(
+        not attached
+        and multipart
+        and any(has_attachment(part, name, mime) for part in structure[0])
+    )
 
 
 def filter_attachments(client, uids, wanted, name=None, mime=None):
@@ -348,30 +389,6 @@ def filter_attachments(client, uids, wanted, name=None, mime=None):
                     raise Problem("Сервер не вернул структуру вложений.")
                 if has_attachment(structure, name, mime) == wanted:
                     yield uid
-
-
-def header_hash(value):
-    return hashlib.sha256(value.encode()).hexdigest()
-
-
-def tag_identity(digest, folder, validity, uid):
-    return digest if digest and digest != "-" else f"uid:{validity}:{uid}:{folder}"
-
-
-def local_labels(email, identities):
-    keys = list(set(identities))
-    if not keys:
-        return {}
-    with database() as db:
-        slots = ",".join("?" for _ in keys)
-        rows = db.execute(
-            f"SELECT identity,flag FROM local_tags WHERE email=? AND identity IN ({slots}) ORDER BY flag",
-            [email, *keys],
-        )
-        by_key = {}
-        for key, flag in rows:
-            by_key.setdefault(key, []).append(label_name(flag.encode()))
-    return by_key
 
 
 def indexed_headers(client, account, folder, validity, uids, budget):
@@ -389,15 +406,19 @@ def indexed_headers(client, account, folder, validity, uids, budget):
     missing = [uid for uid in uids if uid not in cached]
     new = missing[:budget]
     for batch in batched(new, THREAD_BATCH):
-        rows = dict(identifier_rows(client, batch))
-        fresh = rows
+        folder_policy.allow(account.email, folder, client)
+        fresh = dict(identifier_rows(client, batch))
+        folder_policy.allow(account.email, folder, client)
         with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            connection_id(account)
             db.executemany(
                 "INSERT OR REPLACE INTO thread_headers VALUES(?,?,?,?,?)",
                 [(*key, uid, hashes) for uid, hashes in fresh.items()],
             )
         cached.update(fresh)
-    return cached, len(new), len(uids) - len(cached)
+    pending = len(uids) - len(cached)
+    return cached, len(missing) - pending, pending
 
 
 def summaries(client, account, folder, validity, uids):
@@ -413,7 +434,11 @@ def summaries(client, account, folder, validity, uids):
     catalog = folder_policy.catalog(client, account.email) if registered else []
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        if folder in knowledge.visible(db, account.email, catalog):
+        if registered or account.revision is not None:
+            connection_id(account)
+        if not READ_ONLY.get() and folder in knowledge.visible(
+            db, account.email, catalog
+        ):
             db.executemany(
                 "INSERT OR IGNORE INTO observed_uids VALUES(?,?,?,?,?)",
                 [(account.email, folder, validity, uid, time.time()) for uid in rows],
@@ -454,7 +479,8 @@ def summaries(client, account, folder, validity, uids):
         ref = Ref(account=account.email, folder=folder, validity=validity, uid=uid)
         result.append(summary(ref, row, msg))
     attach_local_labels(account.email, result)
-    knowledge.refresh_export(client, account)
+    if not READ_ONLY.get():
+        knowledge.refresh_export(client, account)
     return result
 
 
@@ -481,35 +507,34 @@ def summary(ref, row, msg):
 
 
 def attach_local_labels(email, result):
-    keys = []
-    for item in result:
-        mid = re.search(r"<[^<>\s]+>", item["Message-ID"])
-        keys.append(
-            tag_identity(
-                header_hash(mid[0]) if mid else None,
-                item["ref"]["folder"],
-                item["ref"]["validity"],
-                item["ref"]["uid"],
-            )
-        )
-    scoped = [
-        tag_identity(
-            None, item["ref"]["folder"], item["ref"]["validity"], item["ref"]["uid"]
-        )
-        for item in result
+    keys = [
+        tag_identity(r["ref"]["folder"], r["ref"]["validity"], r["ref"]["uid"])
+        for r in result
     ]
+    # Legacy tags were keyed only by Message-ID. Show candidates for manual
+    # reassignment, never use them in filters or across a folder restriction.
+    legacy = []
+    restricted = any(
+        mode == "blocked" for mode, _ in folder_policy.rules(email).values()
+    )
+    for item in result:
+        mid = re.search(r"<[^<>\s]+>", item.get("headers", item)["Message-ID"])
+        legacy.append(header_hash(mid[0]) if mid and not restricted else "")
     labels = {
-        key: value
-        for batch in batched(keys + scoped, 800)
-        for key, value in local_labels(email, batch).items()
+        k: v
+        for batch in batched([*keys, *legacy], 800)
+        for k, v in local_labels(email, batch).items()
     }
-    for item, key, scope in zip(result, keys, scoped):
-        item["local_labels"] = sorted(set(labels.get(key, []) + labels.get(scope, [])))
+    for item, key, previous in zip(result, keys, legacy):
+        item["local_labels"] = labels.get(key, [])
         item["labels"] = sorted(set(item["labels"] + item["local_labels"]))
+        item["unverified_local_labels"] = sorted(
+            set(labels.get(previous, [])) - set(item["labels"])
+        )
 
 
 def search_folder(
-    client, account, folder, filters, limit, before_ref=None, *, refs_only=False
+    client, account, folder, filters, limit, before_ref=None, *, ids_only=False
 ):
     folder_policy.allow(account.email, folder, client)
     info = client.select_folder(folder, readonly=True)
@@ -527,22 +552,23 @@ def search_folder(
         validity,
         filters,
         before_ref.uid if before_ref else None,
+        info=info,
     )
     uids = list(islice(stream, limit + 1))
     page = uids[:limit]
-    if refs_only:
-        items = [
-            {
-                "ref": Ref(
-                    account=account.email, folder=folder, validity=validity, uid=uid
-                ).model_dump()
-            }
-            for uid in page
-        ]
-    else:
-        items = summaries(client, account, folder, validity, page)
     return {
-        "messages": items,
+        "messages": (
+            [
+                {
+                    "ref": Ref(
+                        account=account.email, folder=folder, validity=validity, uid=uid
+                    ).model_dump()
+                }
+                for uid in page
+            ]
+            if ids_only
+            else summaries(client, account, folder, validity, page)
+        ),
         "next_before": Ref(
             account=account.email, folder=folder, validity=validity, uid=page[-1]
         ).model_dump()
@@ -580,25 +606,41 @@ def reply_source(client, ref, account):
     return fetched_headers(row)
 
 
-def parts(msg):
+def mime_parts(msg):
     # Do not descend into attached messages when selecting downloadable parts.
-    if msg.get_content_disposition() == "attachment" or (
-        not msg.is_multipart()
-        and (msg.get_filename() or msg.get_content_maintype() != "text")
+    if (
+        msg.get_content_disposition() == "attachment"
+        or msg.get_filename()
+        or msg.get_content_maintype() == "message"
+        or (
+            not msg.is_multipart()
+            and (msg.get_content_maintype() != "text" or msg.get("Content-ID"))
+        )
     ):
         yield msg
         return
     for child in msg.iter_parts():
-        if (
-            child.get_filename()
-            or child.get_content_disposition() == "attachment"
-            or child.get_content_maintype() == "message"
-        ):
-            yield child
-        elif child.is_multipart():
-            yield from parts(child)
-        elif child.get_content_maintype() != "text" or child.get("Content-ID"):
-            yield child
+        yield from mime_parts(child)
+
+
+def is_inline(part):
+    return (
+        not part.get_filename()
+        and part.get_content_disposition() != "attachment"
+        and part.get_content_maintype() != "message"
+        and (bool(part.get("Content-ID")) or part.get_content_disposition() == "inline")
+    )
+
+
+def numbered_parts(msg, *, include_inline=False):
+    # Keep the old part numbers in saved references and idempotent Disk paths.
+    for number, part in enumerate(mime_parts(msg), 1):
+        if include_inline or not is_inline(part):
+            yield number, part
+
+
+def parts(msg):
+    return (part for _, part in numbered_parts(msg))
 
 
 def body(msg):
@@ -613,10 +655,11 @@ def body(msg):
     return content, item.get_content_type()
 
 
-def attachments(msg):
+def attachments(msg, *, inline=False):
     return [
         {"part": i, "name": part.get_filename(), "type": part.get_content_type()}
-        for i, part in enumerate(parts(msg), 1)
+        for i, part in numbered_parts(msg, include_inline=True)
+        if is_inline(part) == inline
     ]
 
 
@@ -630,33 +673,28 @@ def attachment_content(part):
 
 
 def read(client, account, ref, offset, count, compact=False):
-    msg = raw_message(client, ref, account)
     from .knowledge import refresh_export, remember_read
 
+    msg = raw_message(client, ref, account)
     content, mime = body(msg)
     if compact and mime == "text/html":
         from .routing import VisibleText
 
-        parser = VisibleText()
-        parser.feed(content)
-        parser.close()
-        content = " ".join(" ".join(parser.text).split())
+        content = " ".join(VisibleText.extract(content).split())
         mime = "text/plain"
-    flags = flags_view(client.get_flags([ref.uid]).get(ref.uid, ()))
-    mid = re.search(r"<[^<>\s]+>", str(msg.get("Message-ID", "")))
-    key = tag_identity(
-        header_hash(mid[0]) if mid else None, ref.folder, ref.validity, ref.uid
-    )
-    scoped = tag_identity(None, ref.folder, ref.validity, ref.uid)
-    tags = local_labels(account.email, [key, scoped])
-    flags["local_labels"] = sorted(set(tags.get(key, []) + tags.get(scoped, [])))
-    flags["labels"] = sorted(set(flags["labels"] + flags["local_labels"]))
-    memory = remember_read(client, account, ref, msg)
-    refresh_export(client, account)
-    return {
-        "ref": ref.model_dump(),
+    flags = client.get_flags([ref.uid]).get(ref.uid)
+    if flags is None:
+        raise Problem("Письмо перемещено или удалено. Повторите поиск.")
+    folder_policy.allow(account.email, ref.folder, client)
+    connection_id(account)
+    memory = None
+    if not READ_ONLY.get():
+        memory = remember_read(client, account, ref, msg)
+        refresh_export(client, account)
+    result = {
         "memory": memory,
-        **flags,
+        "ref": ref.model_dump(),
+        **flags_view(flags),
         "headers": {
             k: str(msg.get(k, ""))
             for k in (
@@ -676,7 +714,10 @@ def read(client, account, ref, offset, count, compact=False):
         "truncated": offset + count < len(content),
         "next_offset": offset + count if offset + count < len(content) else None,
         "attachments": attachments(msg),
+        "inline_parts": attachments(msg, inline=True),
     }
+    attach_local_labels(account.email, [result])
+    return result
 
 
 class Changes(BaseModel):
@@ -710,7 +751,7 @@ def modify(client, account, refs, changes):
         return _modify(client, account, refs, changes, connection)
 
 
-def _modify(client, account, refs, changes, connection):
+def _modify(client, account, refs, changes, connection, *, expected_remote=None):
     from . import label_jobs
 
     first, *rest = refs
@@ -745,16 +786,24 @@ def _modify(client, account, refs, changes, connection):
                 "Сервер не разрешает сохранять эту метку или флаг в выбранной папке."
             )
     uids = sorted({r.uid for r in refs})
-    if set(client.get_flags(uids)) != set(uids):
-        raise Problem("Часть писем уже перемещена. Обновите подборку.")
     keys = {}
     if changes.add_labels or changes.remove_labels:
-        for uid, hashes in identifier_rows(client, uids):
-            keys[uid] = tag_identity(
-                hashes.partition(" ")[0], first.folder, first.validity, uid
-            )
+        for uid, _ in identifier_rows(client, uids):
+            keys[uid] = tag_identity(first.folder, first.validity, uid)
         if len(keys) != len(uids):
             raise Problem("Часть писем уже перемещена. Обновите подборку.")
+    # Compare with the plan after the last header fetch, just before STORE.
+    before = client.get_flags(uids)
+    if set(before) != set(uids):
+        raise Problem("Часть писем уже перемещена. Обновите подборку.")
+    if expected_remote is not None:
+        touched = {f.lower() for f in add + remove}
+        if any(
+            ({flag.decode().lower() for flag in before[uid]} ^ expected_remote[uid])
+            & touched
+            for uid in uids
+        ):
+            raise Problem("Метки уже изменились. Сверьте состояние перед продолжением.")
 
     def recheck(changing=()):
         folder_policy.allow(account.email, first.folder, client)
@@ -788,7 +837,6 @@ def _modify(client, account, refs, changes, connection):
             )
         changed.append({"uid": uid, **flags_view(actual[uid])})
     if keys:
-        scoped = {u: tag_identity(None, first.folder, first.validity, u) for u in keys}
         folder_policy.allow(account.email, first.folder, client)
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -805,7 +853,7 @@ def _modify(client, account, refs, changes, connection):
                 "DELETE FROM local_tags WHERE email=? AND flag=? AND identity=?",
                 [
                     (account.email, flag, key)
-                    for key in (*keys.values(), *scoped.values())
+                    for key in keys.values()
                     for flag in local_remove
                 ],
             )
@@ -817,14 +865,9 @@ def _modify(client, account, refs, changes, connection):
                     for flag in local_add
                 ],
             )
-        labels = local_labels(account.email, [*keys.values(), *scoped.values()])
+        labels = local_labels(account.email, keys.values())
         for row in changed:
-            row["local_labels"] = sorted(
-                set(
-                    labels.get(keys[row["uid"]], [])
-                    + labels.get(scoped[row["uid"]], [])
-                )
-            )
+            row["local_labels"] = labels.get(keys[row["uid"]], [])
             row["labels"] = sorted(set(row["labels"] + row["local_labels"]))
     recheck()
     return changed

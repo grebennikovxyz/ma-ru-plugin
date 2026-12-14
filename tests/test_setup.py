@@ -5,14 +5,21 @@ import sys
 from contextlib import nullcontext
 
 import pytest
+from conftest import Box, Vault
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from conftest import Box, Vault
 from ma_ru import (
-    accounts, browser_pairing, cli, connect_browser, plugin_catalog, server,
-    transport, updates, wizard,
+    accounts,
+    browser_pairing,
+    cli,
+    connect_browser,
+    plugin_catalog,
+    server,
+    transport,
+    updates,
+    wizard,
 )
 from ma_ru.plugin_catalog import catalog
 

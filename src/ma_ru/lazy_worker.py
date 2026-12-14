@@ -22,6 +22,7 @@ def reference(row):
 
 def collect(email, rules, guard):
     acc = accounts.current(email, "organize")
+    email = acc.email
     cutoff = lazy_mail.years_ago(1)
     with mailbox(acc) as client:
         for folder in lazy_mail.permitted_sources(client, email, rules.folders):
@@ -66,13 +67,13 @@ def collect(email, rules, guard):
 
 
 def recheck(client, acc, rules, ref, history, item):
-    """Only reuse a previously read body if it is still safe to disclose."""
+    """Reuse a previously read body only while its disclosure is still permitted."""
     current = lazy_mail.inspect(client, acc, rules, ref, history, with_text=False)
     if current.action in ("keep", "stale"):
         return current
     if current.mid != item.mid:
         return lazy_mail.Decision("stale", "Изменилась идентичность письма")
-    return item if current.action == "classify" else current
+    return current
 
 
 def preview(email, rules, limit=8, *, classify=None, prepare_model=None):
@@ -88,15 +89,20 @@ def preview(email, rules, limit=8, *, classify=None, prepare_model=None):
         history = lazy_mail.History()
         result = []
         for _, folder, validity, uid in candidates:
-            ref = mail.Ref(account=email, folder=folder, validity=validity, uid=uid)
+            ref = mail.Ref(account=acc.email, folder=folder, validity=validity, uid=uid)
             item = lazy_mail.inspect(client, acc, rules, ref, history)
             if item.action == "classify" and classify:
                 if prepare_model:
                     prepare_model()
-                acc = accounts.current(email)
-                item = recheck(client, acc, rules, ref, history, item)
-                if item.action == "classify":
-                    item.action, item.reason = lazy_codex.verdicts(classify(item), 1)[0]
+                acc = accounts.current(email, "organize")
+                current = recheck(client, acc, rules, ref, history, item)
+                if current.action == "classify":
+                    sample = lazy_codex.Sample(item.subject, item.text, item.mid)
+                    item.action, item.reason = lazy_codex.verdicts(
+                        classify(sample), [sample.id]
+                    )[0]
+                else:
+                    item = current
             result.append(
                 {
                     "ref": ref.model_dump(),
@@ -116,45 +122,45 @@ def prepare(row, rules, history):
 
 def eligible_batch(batch, allowed):
     """Read-only. Cancelling asyncio.to_thread cannot stop the IMAP calls."""
-    groups = defaultdict(list)
+    # claim() keeps each batch within one account. Different folders may reuse UIDs.
+    acc = accounts.current(batch[0][0]["account"], "organize")
+    sent = batch[0][2]
     withheld = {}
-    for entry in batch:
-        row = entry[0]
-        groups[row["account"], row["folder"], row["validity"]].append(entry)
-    for (email, _, _), entries in groups.items():
-        acc = accounts.current(email, "organize")
-        pending = {}
-        with mailbox(acc) as client:
-            for row, rules, history, item in entries:
+    with mailbox(acc) as client:
+        # A reply found while checking the last message may protect the first.
+        # Repeat once on a changed Sent cursor, then defer a still-changing batch.
+        for _ in range(2):
+            snapshot = sent.snapshot()
+            pending = defaultdict(dict)
+            for row, rules, history, sample in batch:
                 if not allowed():
                     return [], {}
-                current = recheck(client, acc, rules, reference(row), history, item)
+                if row["id"] in withheld:
+                    continue
+                ref = reference(row)
+                current = recheck(client, acc, rules, ref, history, sample)
                 if current.action == "classify":
-                    pending[row["uid"]] = row, item
+                    pending[ref.folder, ref.validity][ref.uid] = row, sample
                 else:
                     withheld[row["id"]] = current
-            if pending and allowed():
-                # Other headers and Sent updates can take time. Fetch all
-                # surviving flags in a single request immediately before use.
-                mail.checked_folder(client, reference(entries[0][0]), acc)
-                flags = client.get_flags(list(pending))
-                for uid, (row, item) in pending.items():
-                    if lazy_mail.protected_flags(flags.get(uid)):
-                        withheld[row["id"]] = lazy_mail.Decision(
-                            "keep", "Состояние письма изменилось", item.subject
-                        )
-
-    ready = [entry for entry in batch if entry[0]["id"] not in withheld]
-    # Access may have been revoked while checking a later item in the batch.
-    policies = lazy_store.policies()
-    for row, rules, history, _ in ready:
-        email = row["account"]
-        if policies.get(email) != rules:
-            raise Problem("Правила изменились.")
-        accounts.current(email, "organize")
-        folders.allow(email, row["folder"])
-        folders.allow(email, history.folder)
-    return ready, withheld
+            if not pending or snapshot == sent.snapshot():
+                break
+        else:
+            raise Problem("История Отправленных меняется. Повторите разбор позже.")
+        # Checking other headers and Sent can take time. Refresh flags together.
+        for group in pending.values():
+            if not allowed():
+                return [], {}
+            first, _ = next(iter(group.values()))
+            mail.checked_folder(client, reference(first), acc)
+            flags = client.get_flags(list(group))
+            for uid, (row, sample) in group.items():
+                if lazy_mail.protected_flags(flags.get(uid)):
+                    withheld[row["id"]] = lazy_mail.Decision(
+                        "keep", "Состояние письма изменилось", sample.subject
+                    )
+    accounts.connection_id(acc)
+    return [entry for entry in batch if entry[0]["id"] not in withheld], withheld
 
 
 def apply(row, rules, history, item, action, reason, guard, *, confirmed_dest=None):
@@ -216,6 +222,7 @@ def apply(row, rules, history, item, action, reason, guard, *, confirmed_dest=No
             folders.allow(acc.email, dest, client, creating=True)
             if not guard():
                 return
+            accounts.connection_id(acc)
             client.create_folder(dest)
         folders.allow(acc.email, dest, client)
         box = client.folder_status(dest, ["UIDVALIDITY", "UIDNEXT"])
@@ -236,16 +243,28 @@ def apply(row, rules, history, item, action, reason, guard, *, confirmed_dest=No
             lazy_store.finish_item(key, "pending", "Работа приостановлена")
             return
 
+        def check_access():
+            folders.allow(acc.email, ref.folder, client)
+            folders.allow(acc.email, dest, client)
+            folders.allow(acc.email, history.folder, client)
+            accounts.connection_id(acc)
+
         def before_delete(*, expunge=False):
-            # UIDPLUS issues COPY, STORE and UID EXPUNGE separately. Never
-            # change the selected mailbox here, including on the rollback path.
-            accounts.current(acc.email, "organize")
+            # Keep the source selected for each separate UIDPLUS mutation.
+            check_access()
             flags = client.get_flags([ref.uid]).get(ref.uid)
             if lazy_mail.protected_flags(flags, expunge=expunge) or not guard():
                 raise Problem("Перемещение прервано. Проверьте обе папки.")
+            check_access()
 
+        # If access already changed, leave the item pending before any IMAP write.
+        try:
+            check_access()
+        except Problem:
+            lazy_store.finish_item(key, "pending", "Доступ изменился")
+            raise
         reply = removal.move_uids(client, [ref.uid], dest, before_delete=before_delete)
-        removal.record_move(acc.email, dest, 1, reply)
+        removal.record_move(acc.email, dest, 1, reply, [ref])
         lazy_store.finish_item(key, action, reason, item.subject)
 
 
@@ -255,6 +274,7 @@ def reconcile(email):
 
 
 def reconcile_moves(email):
+    email = accounts.address(email).lower()
     with lazy_store.db() as con:
         rows = list(
             con.execute(
@@ -344,29 +364,42 @@ async def run(
 
         budget_exhausted = False
         histories = {email: lazy_mail.History() for email in policies}
+        folder_rules = {email: folders.rules(email) for email in policies}
 
-        async def submit(batch):
-            # Model discovery and quota waits can outlast the original flag
-            # snapshot. Recheck AFTER these waits, then number only safe inputs.
+        def unchanged(email):
+            nonlocal reason, stop
+            if (
+                lazy_store.policies().get(email) != policies[email]
+                or folders.rules(email) != folder_rules[email]
+            ):
+                reason = "Правила изменились"
+                stop = True
+                return False
+            return True
+
+        async def submit(batch, email):
+            # Model discovery and quota waits can outlast the original flag snapshot.
             async with model_slot():
+                if not allowed() or not unchanged(email):
+                    return [], []
                 ready, withheld = await asyncio.to_thread(
                     eligible_batch, batch, allowed
                 )
-                if not allowed():
+                if not allowed() or not unchanged(email):
                     return [], []
-                result = (
-                    await classify([entry[3] for entry in ready]) if ready else None
-                )
+                samples = [entry[3] for entry in ready]
+                result = await classify(samples) if samples else None
                 for key, item in withheld.items():
                     state = "uncertain" if item.action == "review" else item.action
                     lazy_store.finish_item(key, state, item.reason, item.subject)
-                return ready, lazy_codex.verdicts(result, len(ready))
+                return ready, lazy_codex.verdicts(result, [s.id for s in samples])
 
         async def consume(slot):
             nonlocal issued, remaining, reason, stop, budget_exhausted
             more = True
             while more and allowed() and slot < width() and not budget_exhausted:
                 batch = []
+                batch_account = None
                 batch_chars = 0
                 for _ in range(4):
                     if not allowed() or budget_exhausted:
@@ -375,16 +408,16 @@ async def run(
                         reason = "Достигнут лимит писем"
                         more = False
                         break
-                    row = lazy_store.claim(run_id, policies)
+                    row = lazy_store.claim(
+                        run_id, policies, batch_account=batch_account
+                    )
                     if not row:
-                        more = False
+                        more = bool(batch)
                         break
                     issued += 1
                     email = row["account"]
                     rules = policies[email]
-                    if lazy_store.policies().get(email) != rules:
-                        reason = "Правила изменились"
-                        stop = True
+                    if not unchanged(email):
                         return
                     history = histories[email]
                     item = await asyncio.to_thread(prepare, row, rules, history)
@@ -403,29 +436,26 @@ async def run(
                                 allowed,
                             )
                         continue
-                    cost = len(lazy_codex.prompt([item]).encode()) + 512
+                    batch_account = email
+                    sample = lazy_codex.Sample(item.subject, item.text, item.mid)
+                    cost = len(lazy_codex.prompt([sample]).encode()) + 512
                     if remaining is not None and cost > remaining:
                         budget_exhausted = True
                         reason = "Достигнут явный бюджет модели"
                         break
                     if remaining is not None:
                         remaining -= cost
-                    batch.append((row, rules, history, item))
+                    batch.append((row, rules, history, sample))
                     batch_chars += len(item.text)
                     if batch_chars >= 24000:
                         break
                 if batch and allowed():
-                    if any(
-                        lazy_store.policies().get(e[0]["account"]) != e[1]
-                        for e in batch
-                    ):
-                        reason = "Правила изменились"
-                        stop = True
+                    if not unchanged(batch_account):
                         return
-                    task = asyncio.create_task(submit(batch))
+                    task = asyncio.create_task(submit(batch, batch_account))
                     try:
                         while not task.done():
-                            if not allowed():
+                            if not allowed() or not unchanged(batch_account):
                                 return
                             await asyncio.wait([task], timeout=0.25)
                         batch, decisions = await task
@@ -435,6 +465,8 @@ async def run(
                             await asyncio.gather(task, return_exceptions=True)
                     for entry, decision in zip(batch, decisions, strict=True):
                         async with moving:
+                            if not allowed() or not unchanged(batch_account):
+                                return
                             await asyncio.to_thread(
                                 commit_item, *entry, *decision, allowed
                             )
@@ -587,7 +619,7 @@ def digest(email, run_id=None, offset=0, limit=20):
     if not any(mode == "blocked" for mode, _ in folders.rules(acc.email).values()):
         return lazy_store.digest(acc.email, None, run_id, offset, limit)
     with mailbox(acc) as client:
-        items = folders.catalog(client, email)
+        items = folders.catalog(client, acc.email)
         folders.check_blocked_roots(items)
         permitted = {
             i["folder"] for i in items if i["selectable"] and i["mode"] != "blocked"
@@ -633,6 +665,8 @@ async def confirm_trash(account, run_id, limit, ctx):
                     (
                         ref.model_dump(),
                         str(entry[2].get("From", "")),
+                        str(entry[2].get("To", "")),
+                        str(entry[2].get("Cc", "")),
                         entry[1][b"INTERNALDATE"].isoformat(),
                         str(entry[2].get("Subject", "")),
                     )
@@ -650,7 +684,7 @@ async def confirm_trash(account, run_id, limit, ctx):
                         )
         if not snapshot:
             return {"run": run_id, "moved": 0}
-    await removal.confirm_snapshot(ctx, acc.email, dest, snapshot)
+    digest_id = await removal.confirm_snapshot(ctx, acc.email, dest, snapshot)
     moved = 0
     with lazy_store.policy_lock():
         if lazy_store.policies().get(acc.email) != rules:
@@ -683,4 +717,4 @@ async def confirm_trash(account, run_id, limit, ctx):
                     ).fetchone()[0]
                     == "trash"
                 )
-    return {"run": run_id, "moved": moved}
+    return {"run": run_id, "moved": moved, "digest_id": digest_id}

@@ -58,6 +58,9 @@ export class MaRuTrigger implements INodeType {
       if (!batch || !Array.isArray(batch.messages) || batch.feed !== feed || batch.folder !== folder ||
           (batch.account !== undefined && batch.account !== account))
         throw new Error('Invalid Mail.ru batch or mismatched feed');
+      if (batch.messages.some((m: { ref?: { account?: string; folder?: string } }) =>
+          m?.ref?.account !== account || m?.ref?.folder !== folder))
+        throw new Error('Message reference is outside the selected mailbox or folder');
       if (batch.receipt === null && batch.messages.length === 0) return null;
       if (typeof batch.receipt !== 'string' || !batch.receipt.trim())
         throw new Error('Mail.ru batch requires a receipt');

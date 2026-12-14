@@ -154,7 +154,7 @@ def start_run(emails):
     return run
 
 
-def claim(run, accounts_):
+def claim(run, accounts_, *, batch_account=None):
     marks = ",".join("?" for _ in accounts_)
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
@@ -163,7 +163,8 @@ def claim(run, accounts_):
                             ORDER BY received,id LIMIT 1""",
             list(accounts_),
         ).fetchone()
-        if row:
+        # Flush the current batch before starting another mailbox, preserving age order.
+        if row and (batch_account is None or row["account"] == batch_account):
             con.execute(
                 "UPDATE lazy_queue SET state='working',run=? WHERE id=?",
                 (run, row["id"]),

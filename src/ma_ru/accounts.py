@@ -1,6 +1,9 @@
+import hashlib
 import json
+import os
 import re
 import sqlite3
+import stat
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -50,34 +53,65 @@ def vault():
 @contextmanager
 def database():
     DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        info = DATA.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise Problem(
+                "Каталог данных Ma-Ru должен принадлежать пользователю службы."
+            )
+        if info.st_mode & 0o077:
+            DATA.chmod(0o700)
     db = sqlite3.connect(DATA / "mail.sqlite3", timeout=35)
     db.row_factory = sqlite3.Row
     try:
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA secure_delete=ON")
         db.executescript("""
+            CREATE TABLE IF NOT EXISTS mailbox_pairings(
+                id TEXT PRIMARY KEY, email TEXT NOT NULL, expires INTEGER NOT NULL, private_key BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS pairing_claims(
+                ticket TEXT PRIMARY KEY REFERENCES mailbox_pairings(id) ON DELETE CASCADE,
+                owner TEXT NOT NULL, expires INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS retired_vault_keys(
+                secret TEXT PRIMARY KEY, email TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS accounts(
                 email TEXT PRIMARY KEY, mode TEXT NOT NULL, secret TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS release_checks(
                 id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 1,
                 attempt INTEGER NOT NULL DEFAULT 0, success INTEGER, latest TEXT,
                 failed INTEGER NOT NULL DEFAULT 0, notified TEXT);
+            CREATE TABLE IF NOT EXISTS removal_counter(
+                id INTEGER PRIMARY KEY CHECK(id=1), number INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS feeds(
                 email TEXT REFERENCES accounts(email) ON DELETE CASCADE, folder TEXT, name TEXT,
                 validity INTEGER NOT NULL, position INTEGER NOT NULL, batch_end INTEGER, receipt TEXT,
                 PRIMARY KEY(email, folder, name));
-            CREATE TABLE IF NOT EXISTS sends(
-                email TEXT REFERENCES accounts(email) ON DELETE CASCADE, request TEXT, digest TEXT,
-                message_id TEXT, result TEXT, PRIMARY KEY(email,request));
             CREATE TABLE IF NOT EXISTS revisions(
                 email TEXT REFERENCES accounts(email) ON DELETE CASCADE, folder TEXT,
                 validity INTEGER, uid INTEGER, digest TEXT NOT NULL, message_id TEXT NOT NULL,
                 result TEXT, PRIMARY KEY(email,folder,validity,uid));
+            CREATE TABLE IF NOT EXISTS local_tags(
+                email TEXT REFERENCES accounts(email) ON DELETE CASCADE, flag TEXT COLLATE NOCASE,
+                identity TEXT, PRIMARY KEY(email,flag,identity));
+            CREATE TABLE IF NOT EXISTS sends(
+                email TEXT REFERENCES accounts(email) ON DELETE CASCADE, request TEXT, digest TEXT,
+                message_id TEXT, result TEXT, PRIMARY KEY(email,request));
             CREATE TABLE IF NOT EXISTS labels(
                 email TEXT REFERENCES accounts(email) ON DELETE CASCADE, name TEXT,
                 PRIMARY KEY(email,name));
             CREATE TABLE IF NOT EXISTS label_colors(
-                email TEXT REFERENCES accounts(email) ON DELETE CASCADE, name TEXT,
-                color TEXT NOT NULL, PRIMARY KEY(email,name));
+                email TEXT REFERENCES accounts(email) ON DELETE CASCADE,
+                name TEXT, color TEXT NOT NULL, PRIMARY KEY(email,name));
+            CREATE TABLE IF NOT EXISTS label_plans(
+                id TEXT PRIMARY KEY, email TEXT REFERENCES accounts(email) ON DELETE CASCADE,
+                expires INTEGER NOT NULL, payload TEXT NOT NULL,
+                confirmed INTEGER NOT NULL DEFAULT 0, position INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS label_deltas(
+                plan TEXT REFERENCES label_plans(id) ON DELETE CASCADE, folder TEXT,
+                validity INTEGER, uid INTEGER, flag TEXT COLLATE NOCASE, added INTEGER NOT NULL,
+                local INTEGER NOT NULL, state TEXT NOT NULL,
+                PRIMARY KEY(plan,folder,validity,uid,flag));
+            CREATE INDEX IF NOT EXISTS label_delta_state ON label_deltas(plan,state,folder,flag);
             CREATE TABLE IF NOT EXISTS label_jobs(
                 id TEXT PRIMARY KEY, email TEXT REFERENCES accounts(email) ON DELETE CASCADE,
                 connection TEXT NOT NULL, folder TEXT NOT NULL, validity INTEGER NOT NULL,
@@ -90,16 +124,13 @@ def database():
             CREATE TABLE IF NOT EXISTS writing_preferences(
                 email TEXT PRIMARY KEY REFERENCES accounts(email) ON DELETE CASCADE,
                 rules TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS local_tags(
-                email TEXT REFERENCES accounts(email) ON DELETE CASCADE, flag TEXT COLLATE NOCASE,
-                identity TEXT, PRIMARY KEY(email,flag,identity));
-            CREATE TABLE IF NOT EXISTS thread_headers(
-                email TEXT REFERENCES accounts(email) ON DELETE CASCADE, folder TEXT,
-                validity INTEGER, uid INTEGER, hashes TEXT NOT NULL,
-                PRIMARY KEY(email,folder,validity,uid));
             CREATE TABLE IF NOT EXISTS thread_order(
                 email TEXT REFERENCES accounts(email) ON DELETE CASCADE, folder TEXT,
                 validity INTEGER, uid INTEGER, stamp REAL NOT NULL, owner INTEGER NOT NULL,
+                PRIMARY KEY(email,folder,validity,uid));
+            CREATE TABLE IF NOT EXISTS thread_headers(
+                email TEXT REFERENCES accounts(email) ON DELETE CASCADE, folder TEXT,
+                validity INTEGER, uid INTEGER, hashes TEXT NOT NULL,
                 PRIMARY KEY(email,folder,validity,uid));
             CREATE TABLE IF NOT EXISTS mailbox_names(
                 email TEXT PRIMARY KEY REFERENCES accounts(email) ON DELETE CASCADE, name TEXT NOT NULL);
@@ -120,6 +151,9 @@ def database():
             CREATE TABLE IF NOT EXISTS draft_origins(
                 email TEXT REFERENCES accounts(email) ON DELETE CASCADE, ref TEXT PRIMARY KEY,
                 sources TEXT NOT NULL, protected INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS draft_appends(
+                email TEXT REFERENCES accounts(email) ON DELETE CASCADE, message_id TEXT,
+                digest TEXT NOT NULL, sources TEXT, ref TEXT, PRIMARY KEY(email,message_id));
             CREATE TABLE IF NOT EXISTS observed_uids(
                 email TEXT REFERENCES accounts(email) ON DELETE CASCADE, folder TEXT,
                 validity INTEGER, uid INTEGER, observed REAL NOT NULL, PRIMARY KEY(email,folder,validity,uid));
@@ -150,20 +184,27 @@ def database():
                 ref TEXT NOT NULL, category TEXT NOT NULL, fact TEXT NOT NULL, correspondent TEXT NOT NULL,
                 date TEXT NOT NULL, quote TEXT NOT NULL, PRIMARY KEY(fact_id,revision));
         """)
+        from . import feeds
+
+        feeds.ensure_schema(db)
+        # Upgrade previews created by early 0.5 builds, without rebinding stale jobs.
+        if db.execute("PRAGMA user_version").fetchone()[0] < 1:
+            db.execute("BEGIN IMMEDIATE")
+            db.executemany(
+                "UPDATE label_jobs SET connection=? WHERE connection=?",
+                [
+                    (revision_of(k), k)
+                    for (k,) in db.execute(
+                        "SELECT DISTINCT connection FROM label_jobs WHERE length(connection)=32"
+                    )
+                ],
+            )
+            db.execute("PRAGMA user_version=1")
+            db.commit()
         with db:
             yield db
     finally:
         db.close()
-
-
-def connection_id(account):
-    with database() as db:
-        row = db.execute(
-            "SELECT secret FROM accounts WHERE email=?", (account.email,)
-        ).fetchone()
-    if not row or (account.revision is not None and row[0] != account.revision):
-        raise Problem("Подключение изменилось. Повторите поиск.")
-    return row[0]
 
 
 def profiles():
@@ -171,22 +212,73 @@ def profiles():
         return [
             {k: v for k, v in dict(r).items() if v is not None}
             for r in db.execute(
-                "SELECT a.email,a.mode,n.name FROM accounts a LEFT JOIN mailbox_names n ON a.email=n.email ORDER BY a.email"
+                """SELECT a.email,a.mode,n.name,
+                    CASE WHEN EXISTS(SELECT 1 FROM retired_vault_keys r WHERE r.email=a.email)
+                    THEN 1 END AS cleanup_pending
+                    FROM accounts a LEFT JOIN mailbox_names n ON a.email=n.email ORDER BY a.email"""
             )
         ]
 
 
-def save(account):
-    key = uuid4().hex
-    backend = vault()
+def retry_vault_cleanup(email=None):
+    """Retry only retired system key IDs. A missing key is already clean."""
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
+        keys = list(
+            db.execute(
+                """SELECT secret FROM retired_vault_keys
+                   WHERE (? IS NULL OR email=?) AND NOT EXISTS
+                   (SELECT 1 FROM accounts a WHERE a.secret=retired_vault_keys.secret)""",
+                (email, email),
+            )
+        )
+        pending = 0
+        for (key,) in keys:
+            try:
+                backend = vault()
+                if backend.get_password(SERVICE, key) is not None:
+                    backend.delete_password(SERVICE, key)
+            except Exception:  # noqa: BLE001 - keyring plugins raise backend-specific errors
+                # Backend failures may include secret material. Keep only the opaque ID.
+                pending += 1
+            else:
+                db.execute("DELETE FROM retired_vault_keys WHERE secret=?", (key,))
+        return pending
+
+
+def save(account, *, local_store=False, ticket=None, claim=None):
+    value = json.dumps([account.email, account.mode, account.password])
+    use_file = local_store and sys.platform == "linux"
+    backend = None if use_file else vault()
+    if use_file:
+        from . import local_vault
+
+        key = local_vault.seal(value)
+    else:
+        key = uuid4().hex
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if (
+            ticket is not None
+            and not db.execute(
+                """DELETE FROM mailbox_pairings WHERE id=? AND email=? AND expires>unixepoch()
+               AND EXISTS (SELECT 1 FROM pairing_claims WHERE ticket=mailbox_pairings.id
+                           AND owner=? AND expires>unixepoch())""",
+                (ticket, account.email, claim),
+            ).rowcount
+        ):
+            raise Problem("Срок подключения истёк или код уже использован.")
         old = db.execute(
             "SELECT secret FROM accounts WHERE email=?", (account.email,)
         ).fetchone()
-        backend.set_password(
-            SERVICE, key, json.dumps([account.email, account.mode, account.password])
-        )
+        retire = old is not None and not old["secret"].startswith("local:")
+        if retire:
+            db.execute(
+                "INSERT OR IGNORE INTO retired_vault_keys VALUES(?,?)",
+                (old["secret"], account.email),
+            )
+        if backend is not None:
+            backend.set_password(SERVICE, key, value)
         try:
             db.execute(
                 """INSERT INTO accounts VALUES (?,?,?) ON CONFLICT(email)
@@ -195,10 +287,37 @@ def save(account):
             )
             db.commit()
         except Exception:
-            backend.delete_password(SERVICE, key)
+            if backend is not None:
+                backend.delete_password(SERVICE, key)
             raise
-    if old:
-        backend.delete_password(SERVICE, old["secret"])
+    if retire:
+        try:
+            pending = retry_vault_cleanup(account.email)
+        except (OSError, sqlite3.Error, Problem):
+            pending = True
+        if pending:
+            return {
+                "cleanup_pending": True,
+                "warning": "Новый доступ сохранён. Удаление старой записи хранилища будет повторено при запуске Ma-Ru. Для повтора вручную выполните ma-ru cleanup-keys.",
+            }
+    return {}
+
+
+def revision_of(key):
+    # Headless Linux can store a sealed credential in place of the vault key.
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def connection_id(account):
+    with database() as db:
+        row = db.execute(
+            "SELECT secret FROM accounts WHERE email=?", (account.email,)
+        ).fetchone()
+    if not row or (
+        account.revision is not None and revision_of(row[0]) != account.revision
+    ):
+        raise Problem("Подключение изменилось. Повторите поиск.")
+    return revision_of(row[0])
 
 
 def current(email, access: Mode = "read"):
@@ -208,12 +327,20 @@ def current(email, access: Mode = "read"):
         row = db.execute(
             "SELECT secret FROM accounts WHERE email=?", (email,)
         ).fetchone()
-        data = row and vault().get_password(SERVICE, row["secret"])
+        data = None
+        if row:
+            key = row["secret"]
+            if key.startswith("local:"):
+                from . import local_vault
+
+                data = local_vault.unseal(key)
+            else:
+                data = vault().get_password(SERVICE, key)
     if not data:
         raise Problem(
             "Подключите этот ящик на своём компьютере командой ma-ru connect."
         )
-    account = Account(*json.loads(data), revision=row["secret"])
+    account = Account(*json.loads(data), revision=revision_of(key))
     if (
         account.email != email
         or account.mode not in MODES
@@ -229,6 +356,10 @@ def forget(email):
     email = address(email).lower()
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM mailbox_pairings WHERE email=?", (email,))
+        # Keep the opaque retry handle only. A later reconnect must not inherit
+        # the previous installation's email or authorized pairing attempts.
+        db.execute("UPDATE retired_vault_keys SET email='' WHERE email=?", (email,))
         row = db.execute(
             "SELECT secret FROM accounts WHERE email=?", (email,)
         ).fetchone()
@@ -237,8 +368,12 @@ def forget(email):
 
             invalidate_files(email)
             db.execute("DELETE FROM accounts WHERE email=?", (email,))
-            if vault().get_password(SERVICE, row["secret"]) is not None:
+            if (
+                not row["secret"].startswith("local:")
+                and vault().get_password(SERVICE, row["secret"]) is not None
+            ):
                 vault().delete_password(SERVICE, row["secret"])
+
     from .lazy_store import skill_path
 
     skill_path(email).unlink(missing_ok=True)

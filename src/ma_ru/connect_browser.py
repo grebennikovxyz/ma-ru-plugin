@@ -17,7 +17,7 @@ def begin_plugin_connection() -> dict:
         return session.begin()
     except Problem as exc:
         return {"status": "connection_failed", "next": f"{exc} {LOCAL_SETUP}"}
-    except Exception:
+    except Exception:  # noqa: BLE001 - never expose errors from the local key store in chat
         return {
             "status": "connection_failed",
             "next": f"Проверьте доступ к хранилищу. {LOCAL_SETUP}",

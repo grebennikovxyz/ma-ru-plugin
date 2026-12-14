@@ -79,16 +79,24 @@ def check_blocked_roots(items):
         )
 
 
+def _listed(client):
+    # XLIST can add special roles to ordinary LIST rows, or omit user folders.
+    listed = client.list_folders()
+    if not client.has_capability("XLIST"):
+        return listed
+    by_name = {name: (list(flags), delim) for flags, delim, name in listed}
+    for flags, delim, name in client.xlist_folders():
+        current, _ = by_name.setdefault(name, ([], delim))
+        current.extend(flag for flag in flags if flag not in current)
+    return [(flags, delim, name) for name, (flags, delim) in by_name.items()]
+
+
 def catalog(client, email, settings=None):
     if settings is None:
         settings = rules(email)
     items = []
     defaults = {}
-    listed = (
-        client.xlist_folders()
-        if client.has_capability("XLIST")
-        else client.list_folders()
-    )
+    listed = _listed(client)
     advertised = {f.decode().lower() for flags, _, _ in listed for f in flags}
     if r"\spam" in advertised:
         advertised.add(r"\junk")
@@ -187,12 +195,13 @@ def verified_role(client, role):
         "trash": {b"\\trash"},
         "spam": {b"\\junk", b"\\spam"},
     }[role]
-    listed = list(client.list_folders())
-    if client.has_capability("XLIST"):
-        listed.extend(client.xlist_folders())
-    matches = {
-        name
-        for attrs, _, name in listed
-        if flags.intersection(a.lower() for a in attrs)
-    }
-    return next(iter(matches)) if len(matches) == 1 else None
+    found = set()
+    for attrs, _, name in _listed(client):
+        roles = {a.lower() for a in attrs}
+        if not flags.intersection(roles):
+            continue
+        other = {a.decode() for a in (roles - flags)}
+        if other & SYSTEM_ROLES or r"\noselect" in other:
+            return None
+        found.add(name)
+    return next(iter(found)) if len(found) == 1 else None

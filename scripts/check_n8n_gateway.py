@@ -14,7 +14,8 @@ from pathlib import Path
 import trustme
 import uvicorn
 
-from ma_ru import accounts, remote, server as mail_server
+from ma_ru import accounts, feeds, remote
+from ma_ru import server as mail_server
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -34,9 +35,21 @@ def check(work):
     vault, box = Vault(), Box()
     accounts.vault = lambda: vault
     mail_server.mailbox = lambda account: nullcontext(box)
-    accounts.save(accounts.Account("fixture@example.org", "read", "fixture"))
+    account = accounts.Account("fixture@example.org", "read", "fixture")
+    accounts.save(account)
     box.add()
     box.add()
+    # A pending receipt survives a move. The trigger must expose it even when empty.
+    box.data["Orders"] = {}
+    box.add("Orders")
+    feeds.poll(box, account, "Orders", "moved", 1, True)
+    box.data["Orders"].clear()
+    # Pre-upgrade receipts lack a UID list. A gap needs separate owner approval.
+    with accounts.database() as db:
+        db.execute(
+            "INSERT INTO feeds VALUES(?,?,?,?,?,?,?)",
+            (account.email, "INBOX", "legacy", box.validity, 0, 3, "legacy-receipt"),
+        )
     token = secrets.token_urlsafe(32)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

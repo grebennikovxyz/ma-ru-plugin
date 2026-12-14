@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from pathlib import Path
 
 from ma_ru.server import mcp
@@ -27,8 +28,10 @@ async def export():
     data = {}
     for tool in await mcp.list_tools():
         schema = tool.inputSchema
+        description = (tool.description or "").strip()
+        paragraph = re.split(r"\n\s*\n", description, maxsplit=1)[0]
         data[tool.name] = {
-            "description": tool.description.split("\n")[0],
+            "description": " ".join(paragraph.split()),
             "fields": [
                 parameter(name, field, name in schema.get("required", []))
                 for name, field in schema["properties"].items()

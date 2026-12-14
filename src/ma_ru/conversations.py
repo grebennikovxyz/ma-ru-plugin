@@ -5,8 +5,8 @@ from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from itertools import batched, islice
 
-from . import folders, knowledge, mail
-from .accounts import Problem, connection_id, database
+from . import accounts, folders, knowledge, mail
+from .accounts import Problem, database
 from .mail import Ref
 
 SUMMARY = "BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC REPLY-TO SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO LIST-ID LIST-UNSUBSCRIBE AUTO-SUBMITTED PRECEDENCE)]"
@@ -36,36 +36,64 @@ def stamp(row, msg):
         return 0
 
 
-def verified_sent(client):
-    listed = list(client.list_folders())
-    if client.has_capability("XLIST"):
-        listed.extend(client.xlist_folders())
-    roles = {}
-    for flags, _, name in listed:
-        roles.setdefault(name, set()).update(f.decode().lower() for f in flags)
-    names = [name for name, flags in roles.items() if r"\sent" in flags]
-    if len(names) == 1 and roles[names[0]] & folders.SYSTEM_ROLES == {r"\sent"}:
-        return names[0]
+def verified_sent(catalog):
+    candidates = [
+        item for item in catalog if any(r.lower() == r"\sent" for r in item["roles"])
+    ]
+    if len(candidates) == 1:
+        item = candidates[0]
+        if item["selectable"] and system_roles(item) == {r"\sent"}:
+            return item["folder"]
     return None
+
+
+def identifiers(msg):
+    return re.findall(
+        r"<[^<>\s]+>",
+        " ".join(
+            str(value)
+            for key in ("Message-ID", "In-Reply-To", "References")
+            for value in msg.get_all(key, [])
+        ),
+    )
 
 
 def recheck(client, account, connection, names):
     for name in names:
         folders.allow(account.email, name, client)
-    if connection_id(account) != connection:
+    if accounts.connection_id(account) != connection:
         raise Problem("Подключение изменилось. Повторите поиск.")
+
+
+def system_roles(item):
+    roles = {r.lower() for r in item["roles"]} & folders.SYSTEM_ROLES
+    fallback = folders.SYSTEM_ROOTS.get(item["folder"].casefold())
+    if not roles and fallback:
+        roles.add(fallback)
+    return roles
+
+
+def search_folders(catalog, include_archive):
+    return [
+        i["folder"]
+        for i in catalog
+        if i["selectable"]
+        and i["mode"] != "blocked"
+        and (
+            i["mode"] in {"priority", "normal"}
+            or (include_archive and system_roles(i) == {r"\archive"})
+        )
+    ]
 
 
 def scope(client, account, roots, folder, include_sent, include_archive):
     catalog = folders.catalog(client, account.email)
     folders.check_blocked_roots(catalog)
-    sent = verified_sent(client)
+    sent = verified_sent(catalog)
     selected, excluded = [], []
     for item in catalog:
         name = item["folder"]
-        roles = {r.lower() for r in item["roles"]} & folders.SYSTEM_ROLES
-        if not roles and (fallback := folders.SYSTEM_ROOTS.get(name.casefold())):
-            roles.add(fallback)
+        roles = system_roles(item)
         if name == sent:
             roles.add(r"\sent")
         explicit = name == folder if folder else name in roots
@@ -74,11 +102,13 @@ def scope(client, account, roots, folder, include_sent, include_archive):
         consent = (include_sent and name == sent and roles <= {r"\sent"}) or (
             include_archive and roles == {r"\archive"}
         )
-        if permitted and (explicit or (not folder and (ordinary or consent))):
+        if permitted and (explicit or consent or (not folder and ordinary)):
             selected.append(name)
         elif not roles or roles & {r"\sent", r"\archive"}:
             excluded.append(name)
-    if folder and folder not in selected:
+    if (folder and folder not in selected) or (
+        not folder and not roots.issubset(selected)
+    ):
         raise Problem("Выбранная папка недоступна.")
     return selected, excluded, sent
 
@@ -138,7 +168,10 @@ def chronology(client, account, selected, sent, wanted):
                     owner = int(origin == [account.email]) if len(origin) == 1 else -1
                     fresh.append((*key, uid, ts, owner))
                     meta[uid] = ts, owner
+                folders.allow(account.email, name, client)
                 with database() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    accounts.connection_id(account)
                     db.executemany(
                         "INSERT OR IGNORE INTO thread_order VALUES(?,?,?,?,?,?)", fresh
                     )
@@ -182,22 +215,46 @@ def load_page(client, account, selected, required):
 def threads(
     client, account, refs, folder, limit, include_sent, include_archive, after=None
 ):
-    connection = connection_id(account)
+    connection = accounts.connection_id(account)
+    # An explicitly selected root in a skipped folder only extends that
+    # conversation. Never use it to widen the scope of the other roots.
+    names, excluded, sent = scope(
+        client, account, set(), folder, include_sent, include_archive
+    )
+    batches = {}
+    for i, ref in enumerate(refs):
+        if ref.account != account.email:
+            raise Problem("Выберите цепочки одного ящика.")
+        folders.allow(account.email, ref.folder, client)
+        extra = ref.folder if not folder and ref.folder not in names else None
+        batches.setdefault(extra, []).append(i)
+    results = [None] * len(refs)
+    for extra, indices in batches.items():
+        selection = (
+            (names, excluded, sent)
+            if extra is None
+            else scope(client, account, {extra}, None, include_sent, include_archive)
+        )
+        pages = _thread_pages(
+            client, account, [refs[i] for i in indices], selection, limit, after
+        )
+        for i, page in zip(indices, pages):
+            results[i] = page
+    recheck(
+        client,
+        account,
+        connection,
+        {f for page in results for f in page["folders"]} | {r.folder for r in refs},
+    )
+    return results
+
+
+def _thread_pages(client, account, refs, selection, limit, after):
+    selected, excluded, sent = selection
     seeds = []
     for ref in refs:
         msg = mail.reply_source(client, ref, account)
-        keys = re.findall(
-            r"<[^<>\s]+>",
-            " ".join(
-                str(v)
-                for k in ("Message-ID", "In-Reply-To", "References")
-                for v in msg.get_all(k, [])
-            ),
-        )
-        seeds.append(set(map(mail.header_hash, keys)))
-    selected, excluded, sent = scope(
-        client, account, {r.folder for r in refs}, folder, include_sent, include_archive
-    )
+        seeds.append(set(map(mail.header_hash, identifiers(msg))))
     links, locations = {}, {}
     remaining, budget = 0, 2 * mail.THREAD_BATCH
     for name in selected:
@@ -245,7 +302,7 @@ def threads(
                 ),
                 None,
             )
-            if start is None or remaining:
+            if start is None or remaining or start == len(matches):
                 raise Problem("Указатель цепочки устарел. Начните чтение сначала.")
         page = [row[1] for row in matches[start : start + limit]]
         last = {
@@ -266,7 +323,11 @@ def threads(
                 "remaining_headers": remaining,
                 "index_complete": not remaining,
                 "history_complete": bool(
-                    group and not remaining and not excluded and sent in selected
+                    group
+                    and not remaining
+                    and not excluded
+                    and sent in selected
+                    and all(row[2] is not None for row in matches)
                 ),
                 "truncated": bool(more or remaining),
                 "next_after": page[-1] if more and not remaining else None,
@@ -274,7 +335,6 @@ def threads(
             }
         )
     items = load_page(client, account, selected, required)
-    recheck(client, account, connection, set(selected) | {r.folder for r in refs})
     for result in results:
         result["messages"] = [items[key] for key in result["messages"]]
         if result["next_after"]:
@@ -285,12 +345,13 @@ def threads(
 
 
 def digest(client, account, include_sent, include_archive, days):
-    connection = connection_id(account)
+    connection = accounts.connection_id(account)
     names, excluded, sent = scope(
         client, account, set(), None, include_sent, include_archive
     )
     complete = True
     links, messages = {}, []
+    uncertain = set()
     # This is a bounded review of recent mail. Never infer a reply from \Seen.
     for name in names:
         folders.allow(account.email, name, client)
@@ -312,23 +373,23 @@ def digest(client, account, include_sent, include_archive, days):
             rows = client.fetch(group, [SUMMARY, "INTERNALDATE", "FLAGS"])
             if len(rows) != len(group):
                 complete = False
-            for uid, row in rows.items():
+            for uid in group:
+                row = rows.get(uid)
+                if not row or rb"\Deleted" in row.get(b"FLAGS", ()):
+                    complete = False
+                    continue
                 msg = mail.fetched_headers(row)
                 if automated(msg):
                     continue
-                owner = [a for a, _ in knowledge.addresses(msg, ("From",))] == [
-                    account.email
-                ]
-                if (name == sent) != owner:
-                    continue
-                keys = re.findall(
-                    r"<[^<>\s]+>",
-                    " ".join(
-                        str(msg.get(k, ""))
-                        for k in ("Message-ID", "In-Reply-To", "References")
-                    ),
-                )
+                senders = [a for a, _ in knowledge.addresses(msg, ("From",))]
+                keys = identifiers(msg)
                 connect(links, keys)
+                owner = senders == [account.email]
+                if len(senders) != 1 or (name == sent) != owner:
+                    # Sent can contain aliases and imported messages. Keep the
+                    # link, but never infer who owes a reply from that sender.
+                    uncertain.update(keys)
+                    continue
                 ref = Ref(
                     account=account.email,
                     folder=name,
@@ -354,14 +415,15 @@ def digest(client, account, include_sent, include_archive, days):
     ):
         if known.intersection(keys):
             continue
-        known.update(component(links, keys))
+        group = component(links, keys)
+        known.update(group)
         items.append(
             {
                 "ref": ref.model_dump(),
                 "subject": str(msg.get("Subject", ""))[:300],
                 "correspondent": str(msg.get("To" if owner else "From", ""))[:300],
                 "action": ("waiting" if owner else "reply")
-                if history and keys and ts
+                if history and keys and ts and group.isdisjoint(uncertain)
                 else "check",
                 "date": str(msg.get("Date", "")),
                 "starred": starred,
@@ -374,15 +436,15 @@ def digest(client, account, include_sent, include_archive, days):
         "candidates": len(items),
         "folders": names,
         "days": days,
-        "history_complete": history,
+        "history_complete": history and not uncertain,
         "scope_complete": complete,
         "excluded_folders": excluded,
     }
 
 
 def examples(client, account, limit):
-    connection = connection_id(account)
-    sent = verified_sent(client)
+    connection = accounts.connection_id(account)
+    sent = verified_sent(folders.catalog(client, account.email))
     if not sent:
         raise Problem("Нужна однозначно определённая папка Отправленных.")
     folders.allow(account.email, sent, client)
@@ -392,7 +454,7 @@ def examples(client, account, limit):
     rows = client.fetch(recent, [SUMMARY, "RFC822.SIZE"]) if recent else {}
     for uid in recent:
         row = rows.get(uid)
-        if not row or row.get(b"RFC822.SIZE", 0) > 512 * 1024:
+        if not row or not 0 < (row.get(b"RFC822.SIZE") or 0) <= 512 * 1024:
             continue
         msg = mail.fetched_headers(row)
         if automated(msg) or [a for a, _ in knowledge.addresses(msg, ("From",))] != [

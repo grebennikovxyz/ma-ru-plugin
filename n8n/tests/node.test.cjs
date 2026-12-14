@@ -178,6 +178,20 @@ test('trigger skips idle polls but emits receipts when a pending batch was empti
   assert.deepEqual(result, [[{ json: { ...removed, account: params.account } }]]);
 });
 
+test('trigger rejects the entire batch if any message lacks a matching mailbox and folder', async () => {
+  const source = trigger();
+  const ref = batch.messages[0].ref;
+  for (const message of [
+    { ref: { ...ref, uid: 20, account: 'other@example.org' } },
+    { ref: { ...ref, uid: 20, folder: 'Archive' } },
+    {},
+    null,
+  ]) {
+    const ctx = pollContext({ structuredContent: { ...batch, messages: [...batch.messages, message] } });
+    await assert.rejects(source.poll.call(ctx), /outside the selected mailbox or folder/);
+  }
+});
+
 test('trigger fails closed on missing receipt, incorrect feed or gateway error', async () => {
   const source = trigger();
   for (const reply of [

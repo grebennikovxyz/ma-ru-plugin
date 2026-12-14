@@ -6,7 +6,6 @@ from filelock import FileLock
 
 from . import accounts, folders, mail
 from .accounts import Problem, database
-from .removal import access_key
 
 
 def lock():
@@ -15,7 +14,12 @@ def lock():
 
 
 def authorize(db, email, folder, connection=None):
-    current = access_key(db, email)
+    row = db.execute(
+        "SELECT mode,secret FROM accounts WHERE email=?", (email,)
+    ).fetchone()
+    if not row or row["mode"] not in {"organize", "send"}:
+        raise Problem("Нет разрешения на изменение почты.")
+    current = accounts.revision_of(row["secret"])
     if connection is not None and current != connection:
         raise Problem("Подключение изменилось. Создайте новую подборку.")
     settings = {
@@ -40,6 +44,12 @@ def supersede(db, email, folder, validity, uids, keywords):
         row["id"] for row in jobs if mail.keyword(row["label"]).lower() in tokens
     ]
     marks = ",".join("?" for _ in uids)
+    db.executemany(
+        f"""UPDATE label_deltas SET state='changed'
+            WHERE plan IN (SELECT id FROM label_plans WHERE email=?)
+            AND state='applied' AND folder=? AND validity=? AND flag=? AND uid IN ({marks})""",
+        [(email, folder, validity, flag, *uids) for flag in tokens],
+    )
     db.executemany(
         f"""UPDATE label_items SET state='changed'
             WHERE job=? AND state='added' AND uid IN ({marks})""",
@@ -163,13 +173,10 @@ def apply_page(client, account, job, rows, undo):
     writable = {f.lower() for f in info.get(b"PERMANENTFLAGS", ())}
     token = flag.lower().encode()
     local = token not in writable and rb"\*" not in writable
+    found = (
+        set() if undo else {uid for uid, _ in mail.identifier_rows(client, list(rows))}
+    )
     flags = client.get_flags(list(rows))
-    keys = {}
-    if not undo:
-        keys = {
-            uid: mail.tag_identity(hashes.split()[0], folder, validity, uid)
-            for uid, hashes in mail.identifier_rows(client, list(rows))
-        }
     outcomes, remote = {}, []
     folders.allow(account.email, folder, client)
     with database() as db:
@@ -182,7 +189,7 @@ def apply_page(client, account, job, rows, undo):
             )
         for uid, was_local in rows.items():
             present = {f.lower() for f in flags.get(uid, ())}
-            identity = mail.tag_identity(None, folder, validity, uid)
+            identity = mail.tag_identity(folder, validity, uid)
             if undo and was_local:
                 db.execute(
                     "DELETE FROM local_tags WHERE email=? AND flag=? AND identity=?",
@@ -192,7 +199,7 @@ def apply_page(client, account, job, rows, undo):
             elif (
                 uid not in flags
                 or rb"\deleted" in present
-                or (not undo and uid not in keys)
+                or (not undo and uid not in found)
             ):
                 outcomes[uid] = "missing"
             elif undo and token not in present:
@@ -202,8 +209,8 @@ def apply_page(client, account, job, rows, undo):
             elif not undo and (
                 token in present
                 or db.execute(
-                    "SELECT 1 FROM local_tags WHERE email=? AND flag=? AND identity IN (?,?)",
-                    (account.email, flag, identity, keys[uid]),
+                    "SELECT 1 FROM local_tags WHERE email=? AND flag=? AND identity=?",
+                    (account.email, flag, identity),
                 ).fetchone()
             ):
                 outcomes[uid] = "existing"

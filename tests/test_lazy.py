@@ -131,7 +131,11 @@ def test_personal_invoice_advert_and_digest(inbox):
         classified.extend(item.mid for item in items)
         return {
             "decisions": [
-                {"id": i, "kind": "advertisement", "reason": "Только каталог скидок"}
+                {
+                    "id": items[i].id,
+                    "kind": "advertisement",
+                    "reason": "Только каталог скидок",
+                }
                 for i in range(len(items))
             ]
         }
@@ -177,7 +181,7 @@ def test_all_three_cancel_and_resume_without_second_move(inbox):
         async def approve(items):
             return {
                 "decisions": [
-                    {"id": i, "kind": "advertisement", "reason": "Каталог"}
+                    {"id": items[i].id, "kind": "advertisement", "reason": "Каталог"}
                     for i in range(len(items))
                 ]
             }
@@ -282,7 +286,11 @@ def test_recheck_flags_after_classification_and_budget(inbox):
         nonlocal called
         called += 1
         box.flags[1] = {rb"\Flagged"}
-        return {"decisions": [{"id": 0, "kind": "advertisement", "reason": "Sale"}]}
+        return {
+            "decisions": [
+                {"id": items[0].id, "kind": "advertisement", "reason": "Sale"}
+            ]
+        }
 
     result = asyncio.run(
         worker.run({acc.email: rules}, star_while_classifying, token_budget=512)
@@ -298,12 +306,14 @@ def test_recheck_flags_after_classification_and_budget(inbox):
 def test_batched_decisions_reject_missing_or_duplicate_ids():
     ad = {"id": 1, "kind": "advertisement", "reason": "Каталог"}
     info = {"id": 0, "kind": "important", "reason": "Доставка"}
-    assert [x[0] for x in codex.verdicts({"decisions": [ad, info]}, 2)] == [
+    assert [x[0] for x in codex.verdicts({"decisions": [ad, info]}, [0, 1])] == [
         "review",
         "trash",
     ]
-    assert all(x[0] == "review" for x in codex.verdicts({"decisions": [ad, ad]}, 2))
-    assert all(x[0] == "review" for x in codex.verdicts({"decisions": [ad]}, 2))
+    assert all(
+        x[0] == "review" for x in codex.verdicts({"decisions": [ad, ad]}, [0, 1])
+    )
+    assert all(x[0] == "review" for x in codex.verdicts({"decisions": [ad]}, [0, 1]))
 
 
 def test_absolute_window_survives_restart_and_week_limit():
@@ -377,7 +387,7 @@ def test_approval_rechecks_star_and_binds_page_after_click(inbox):
     async def advertisement(items):
         return {
             "decisions": [
-                {"id": i, "kind": "advertisement", "reason": "Sale"}
+                {"id": items[i].id, "kind": "advertisement", "reason": "Sale"}
                 for i in range(len(items))
             ]
         }
@@ -392,7 +402,7 @@ def test_approval_rechecks_star_and_binds_page_after_click(inbox):
         box.flags[1] = {rb"\Flagged"}
         box.message(3)
         return SimpleNamespace(
-            action="accept", data=schema(move_listed_messages_to_trash=True)
+            action="accept", data=schema(confirmation=prompt.splitlines()[-1])
         )
 
     async def decline(prompt, schema):
@@ -432,7 +442,13 @@ def test_manual_mcp_sampling_proposes_instead_of_moving(inbox):
                 text=json.dumps(
                     {
                         "decisions": [
-                            {"id": 0, "kind": "advertisement", "reason": "Sale"}
+                            {
+                                "id": json.loads(
+                                    messages[0].content.text.splitlines()[-1]
+                                )[0]["id"],
+                                "kind": "advertisement",
+                                "reason": "Sale",
+                            }
                         ]
                     }
                 )
@@ -463,7 +479,7 @@ def test_v030_policy_keeps_automatic_action_and_existing_work_identity():
 async def advertising(items):
     return {
         "decisions": [
-            {"id": i, "kind": "advertisement", "reason": "Sale"}
+            {"id": items[i].id, "kind": "advertisement", "reason": "Sale"}
             for i in range(len(items))
         ]
     }
@@ -722,3 +738,58 @@ def test_recheck_after_waiting_for_model_catalog(inbox, monkeypatch, setup):
         result = asyncio.run(lazy_cli.manual(acc.email, 1, 5000))
         assert worker.digest(acc.email, result["run"])["counts"] == {"keep": 1}
     assert box.seen_bodies == [1] and not box.moves
+
+
+def test_review_retains_local_labels_with_confirmed_copyuid(inbox, monkeypatch):
+    from ma_ru import accounts, mail
+
+    acc, box, rules = inbox
+    box.message(10, sender="unapproved@example.org")
+    old_id = mail.tag_identity("INBOX", box.validity, 10)
+    with accounts.database() as db:
+        db.execute(
+            "INSERT INTO local_tags VALUES(?,?,?)", (acc.email, "orders", old_id)
+        )
+    move = box.move
+
+    def confirmed(uids, dest):
+        move(uids, dest)
+        return f"[COPYUID {box.validity} 10 1]".encode()
+
+    monkeypatch.setattr(box, "move", confirmed)
+    asyncio.run(worker.run({acc.email: rules}, None))
+    assert box.moves == [("INBOX", 10, lm.REVIEW)]
+    with accounts.database() as db:
+        identities = [r[0] for r in db.execute("SELECT identity FROM local_tags")]
+    assert identities == [mail.tag_identity(lm.REVIEW, box.validity, 1)]
+
+
+def test_mcp_sampling_timeout_releases_pending_mail(inbox, monkeypatch):
+    from types import SimpleNamespace
+
+    from ma_ru import server
+
+    acc, box, _ = inbox
+    box.message(1)
+    cancelled = []
+
+    async def unresponsive(messages, **options):
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.append(True)
+
+    session = SimpleNamespace(
+        check_client_capability=lambda _: True, create_message=unresponsive
+    )
+    monkeypatch.setattr(codex, "CLASSIFICATION_TIMEOUT", 0.05)
+    with pytest.raises(server.Problem, match="не ответил вовремя"):
+        run = server.lazy_run(acc.email, 1, 12000, SimpleNamespace(session=session))
+        asyncio.run(asyncio.wait_for(run, 5))
+
+    assert cancelled and not box.moves
+    with store.db() as db:
+        row = db.execute("SELECT state, run FROM lazy_queue").fetchone()
+        assert (row["state"], row["run"]) == ("pending", None)
+    with store.lock().acquire(timeout=0):
+        pass

@@ -19,6 +19,20 @@
       }
     ]
   },
+  "begin_plugin_connection": {
+    "description": "Open a private browser session to connect a Mail.ru mailbox.",
+    "fields": []
+  },
+  "finish_plugin_connection": {
+    "description": "Accept the encrypted GP1 code from this session's personal form.",
+    "fields": [
+      {
+        "name": "code",
+        "type": "string",
+        "required": true
+      }
+    ]
+  },
   "check_plugin_updates": {
     "description": "Check versions in the publication channels and configure background checks.",
     "fields": [
@@ -38,20 +52,6 @@
       }
     ]
   },
-  "begin_plugin_connection": {
-    "description": "Open a private browser session to connect a Mail.ru mailbox.",
-    "fields": []
-  },
-  "finish_plugin_connection": {
-    "description": "Accept the encrypted GP1 code from this session's personal form.",
-    "fields": [
-      {
-        "name": "code",
-        "type": "string",
-        "required": true
-      }
-    ]
-  },
   "list_accounts": {
     "description": "List locally connected addresses and their access modes. For first connection run ma-ru connect.",
     "fields": []
@@ -60,8 +60,33 @@
     "description": "Show connected sender addresses and whether sending is enabled. No unverified aliases.",
     "fields": []
   },
+  "begin_mailbox_connection": {
+    "description": "Start a private app-password form for the owner. Follow the returned form instructions in the owner's private chat. Set same_device only if the owner opens the browser on the Gateway host. Check list_accounts after submission.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "name": "same_device",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
+  "finish_mailbox_connection": {
+    "description": "Redeem the encrypted GP1 code from the owner's browser once. Accept only the sealed code.",
+    "fields": [
+      {
+        "name": "envelope",
+        "type": "string",
+        "required": true
+      }
+    ]
+  },
   "version_status": {
-    "description": "Show installed and published stable versions. Refresh explicitly to check GitHub now.",
+    "description": "Show the installed version and compare the installation channel, using GitHub for legacy installs.",
     "fields": [
       {
         "name": "refresh",
@@ -122,7 +147,7 @@
     ]
   },
   "lazy_confirm_trash": {
-    "description": "Show a page of proposed advertisements and move only after interactive owner confirmation.",
+    "description": "Show the proposed messages. Move only after the owner enters this digest's phrase in the MCP form.",
     "fields": [
       {
         "name": "account",
@@ -201,7 +226,7 @@
     ]
   },
   "search_messages": {
-    "description": "Search one explicit permitted folder or all active folders in priority order. Continue with next_before and identical filters.",
+    "description": "Search one explicit permitted folder or all active folders in priority order. Include Archive only when requested. Continue with next_before and identical filters.",
     "fields": [
       {
         "name": "account",
@@ -227,6 +252,11 @@
       {
         "name": "before",
         "type": "object"
+      },
+      {
+        "name": "include_archive",
+        "type": "boolean",
+        "default": false
       }
     ]
   },
@@ -257,11 +287,51 @@
       {
         "name": "before",
         "type": "object"
+      },
+      {
+        "name": "include_archive",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
+  "search_message_ids": {
+    "description": "Return only mailbox-scoped references and next_before. Include Archive only on request. No previews or contact learning.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "filters",
+        "type": "object",
+        "required": true
+      },
+      {
+        "name": "folder",
+        "type": "string"
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "default": 100,
+        "minimum": 1,
+        "maximum": 100
+      },
+      {
+        "name": "before",
+        "type": "object"
+      },
+      {
+        "name": "include_archive",
+        "type": "boolean",
+        "default": false
       }
     ]
   },
   "read_message": {
-    "description": "Read a message without marking it seen; list attachments and page through the body.",
+    "description": "Read without marking seen. Use compact=true for plain text from HTML and retain that setting across pages. Apply the mailbox learning and export settings.",
     "fields": [
       {
         "name": "ref",
@@ -289,7 +359,7 @@
     ]
   },
   "read_messages": {
-    "description": "Read a batch from one account with a body preview for each message.",
+    "description": "Preview message bodies from one account. Apply its contact learning and local export settings to each read.",
     "fields": [
       {
         "name": "refs",
@@ -299,7 +369,7 @@
     ]
   },
   "index_mail_headers": {
-    "description": "Warm the local conversation index for an explicit permitted folder. Continue with next_before. Read only identifier headers.",
+    "description": "Warm the local conversation index for an explicit permitted folder. Continue with next_before. Only fetch identifier headers. If missing is nonzero retry this page.",
     "fields": [
       {
         "name": "account",
@@ -435,6 +505,20 @@
       }
     ]
   },
+  "writing_style": {
+    "description": "Read the local writing guide. Save only owner-approved rules, without samples. An empty string clears the guide.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "rules",
+        "type": "string"
+      }
+    ]
+  },
   "read_attachment": {
     "description": "Read a MIME attachment in base64 chunks. Offset and count are bytes before encoding.",
     "fields": [
@@ -465,7 +549,7 @@
     ]
   },
   "route_attachments": {
-    "description": "Match any owner-selected phrase in subject/body. An explicit [] matches all mail.",
+    "description": "Match any owner-selected phrase in subject/body. An explicit [] matches all mail. Include unnamed inline images only when the owner explicitly requests them. Preview paths or copy matching attachments to the owner's chosen folder using the connected Ya-Di profile. Pin user.uid from Ya-Di get_profile. On retry use the same ref and folder. If a deadline was requested, pass calendar_request to Ya-Cal create_event after a successful non-preview run.",
     "fields": [
       {
         "name": "ref",
@@ -495,6 +579,11 @@
       {
         "name": "deadline",
         "type": "object"
+      },
+      {
+        "name": "include_inline",
+        "type": "boolean",
+        "default": false
       }
     ]
   },
@@ -534,7 +623,7 @@
     ]
   },
   "create_label": {
-    "description": "Register an IMAP label name for this account. Applying it uses a server keyword when supported, or a personal plugin tag.",
+    "description": "Register an IMAP label name for this account. Applying it writes the keyword to actual messages.",
     "fields": [
       {
         "name": "account",
@@ -549,7 +638,7 @@
     ]
   },
   "set_label_color": {
-    "description": "Register a label and store its local display color as #RRGGBB.",
+    "description": "Set a local #RRGGBB color in Ma-Ru or clear with null. Other mail clients are unaffected.",
     "fields": [
       {
         "name": "account",
@@ -563,21 +652,6 @@
       },
       {
         "name": "color",
-        "type": "string",
-        "required": true
-      }
-    ]
-  },
-  "writing_style": {
-    "description": "Read the local writing guide. Save only owner-approved rules, without samples. An empty string clears the guide.",
-    "fields": [
-      {
-        "name": "account",
-        "type": "string",
-        "required": true
-      },
-      {
-        "name": "rules",
         "type": "string"
       }
     ]
@@ -648,6 +722,75 @@
       }
     ]
   },
+  "preview_bulk_labels": {
+    "description": "Preview up to 5000 matches in one mailbox and freeze exact UIDs for 24 hours. No labels are changed.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "filters",
+        "type": "object",
+        "required": true
+      },
+      {
+        "name": "add_labels",
+        "type": "array",
+        "required": true
+      },
+      {
+        "name": "remove_labels",
+        "type": "array"
+      },
+      {
+        "name": "folders",
+        "type": "array"
+      }
+    ]
+  },
+  "apply_bulk_labels": {
+    "description": "Apply after owner approval or stop and undo verified changes with undo=true. Continue the same operation until done.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "plan_id",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "undo",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
+  "bulk_label_status": {
+    "description": "Report progress and label changes. Review uncertain, changed or missing items using next_after.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "plan_id",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "after",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0
+      }
+    ]
+  },
   "modify_messages": {
     "description": "Apply or remove labels, mark read/unread, star/unstar up to 100 selected messages in one folder.",
     "fields": [
@@ -679,7 +822,7 @@
     ]
   },
   "move_messages": {
-    "description": "Move a selected batch in one folder, archive, or move to Trash. Choose either an exact folder or a system role. No mailbox-wide expunge.",
+    "description": "Move selected messages in one mailbox. Moving to Trash, Spam or Drafts requires the owner to type the displayed digest phrase.",
     "fields": [
       {
         "name": "refs",
@@ -704,7 +847,7 @@
     ]
   },
   "cleanup_folder": {
-    "description": "Use preview=true for counts and size. Otherwise permanently clean only on an explicit owner request or owner-configured schedule.",
+    "description": "Use preview=true for counts and size. Only clean permanently on owner request or owner-configured schedule.",
     "fields": [
       {
         "name": "account",
@@ -756,7 +899,7 @@
     ]
   },
   "prepare_reply": {
-    "description": "Create a reply draft, using the receiving mailbox unless the user explicitly selects another sender.",
+    "description": "Create a reply draft, using the receiving mailbox unless the user explicitly selects another sender. Use reply_all only when explicitly requested. Return From, visible recipients and draft ref. Send only on the owner's request.",
     "fields": [
       {
         "name": "ref",
@@ -780,7 +923,7 @@
     ]
   },
   "create_draft": {
-    "description": "Save a server-side draft, reply or forward, with optional MIME attachments. Does not send.",
+    "description": "Save a draft, reply or forward. Use forward_messages for 1–10 originals from this mailbox as EML. Does not send.",
     "fields": [
       {
         "name": "account",
@@ -869,7 +1012,7 @@
     ]
   },
   "forget_stopped_copy": {
-    "description": "Erase the local MIME copy of a stopped send only when the owner requests it.",
+    "description": "Erase the local MIME copy of a stopped send only when explicitly requested by the owner.",
     "fields": [
       {
         "name": "account",
@@ -938,7 +1081,7 @@
     ]
   },
   "resolve_recipient": {
-    "description": "Look up a name, alias or address, consulting permitted Sent headers from the last 90 days. Ask the owner when needs_choice.",
+    "description": "Resolve a recipient using the local contacts index. Learning can index 90 days of permitted Sent headers. Ask the owner when needs_choice.",
     "fields": [
       {
         "name": "account",
@@ -1093,7 +1236,7 @@
     ]
   },
   "mailbox_overview": {
-    "description": "Group messages by receiving account and folder, priority folders first. Omit scopes for all accounts.",
+    "description": "Group messages by receiving account and folder, priority folders first. Omit scopes for all accounts. Each folder has its own page; continue with search_messages on that account and folder.",
     "fields": [
       {
         "name": "scopes",
@@ -1113,7 +1256,7 @@
     ]
   },
   "poll_mailboxes": {
-    "description": "Poll each selected mailbox's active folders. Acknowledge each successful folder receipt separately.",
+    "description": "Poll each selected mailbox's active folders. Acknowledge each successful folder receipt separately. A new folder discovered after baseline includes its first arrival. A skipped or blocked folder cannot be opted in here.",
     "fields": [
       {
         "name": "feed",
@@ -1140,7 +1283,7 @@
     ]
   },
   "acknowledge_batch": {
-    "description": "Commit the batch after successful processing. A stale or repeated receipt cannot skip a newer batch.",
+    "description": "Recheck and commit a fully processed batch. Check advanced. Resolve missing_uids before explicitly listing them in skip_missing_uids. Only confirm_legacy_gap after manually reconciling an old receipt whose original membership is unknown.",
     "fields": [
       {
         "name": "account",
@@ -1161,6 +1304,144 @@
         "name": "folder",
         "type": "string",
         "default": "INBOX"
+      },
+      {
+        "name": "skip_missing_uids",
+        "type": "array"
+      },
+      {
+        "name": "confirm_legacy_gap",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
+  "preview_routing_rule": {
+    "description": "Test owner-selected criteria against recent messages. No feeds, files or calendar writes. Limit applies to inspected messages. A blank phrase list matches any subject/body.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "settings",
+        "type": "object",
+        "required": true
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 100
+      }
+    ]
+  },
+  "save_routing_rule": {
+    "description": "Save a paused rule for one selected folder. Use a separate rule per folder. The owner must explicitly activate it and schedule the existing n8n or OpenClaw runner.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "settings",
+        "type": "object",
+        "required": true
+      }
+    ]
+  },
+  "set_routing_rule_active": {
+    "description": "Pause immediately or activate/resume with interactive owner approval. This never installs a scheduler. The first activation fixes the initial mailbox position.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "rule_id",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "active",
+        "type": "boolean",
+        "required": true
+      }
+    ]
+  },
+  "routing_rule_status": {
+    "description": "Show accessible rules, external runner, interval, Unix timestamps and pending UIDs.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "rule_id",
+        "type": "string"
+      }
+    ]
+  },
+  "run_routing_rule": {
+    "description": "Run one approved page. For needs_deadline, retry with the receipt and decisions by UID using owner-approved times or explicit skip_calendar. For calendar_pending, call Ya-Cal create_event with calendar_request. Never acknowledge failed actions.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "rule_id",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "default": 10,
+        "minimum": 1,
+        "maximum": 100
+      },
+      {
+        "name": "receipt",
+        "type": "string"
+      },
+      {
+        "name": "decisions",
+        "type": "array"
+      }
+    ]
+  },
+  "acknowledge_routing_rule": {
+    "description": "Commit this rule page only after all actions. Supply the request IDs for which Ya-Cal returned saved=true. Resolve each missing UID before explicitly listing it.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "rule_id",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "receipt",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "calendar_saved",
+        "type": "array"
+      },
+      {
+        "name": "skip_missing_uids",
+        "type": "array"
       }
     ]
   }

@@ -4,16 +4,20 @@ import asyncio
 import json
 import math
 import os
+import secrets
 import shutil
 import signal
 import tempfile
 import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .accounts import Problem
 from .lazy_store import window_budget
+
+CLASSIFICATION_TIMEOUT = 90
 
 RESULT = {
     "type": "object",
@@ -36,8 +40,19 @@ INSTRUCTIONS = (
     "Return advertisement only when the entire message is purely promotional. For information, "
     "deadlines, account changes, transactions, contracts or personal correspondence return important. "
     "When unsure return uncertain. Give a short factual reason in Russian. Return only JSON "
-    'in the form {"decisions":[{"id":0,"kind":"uncertain","reason":"..."}]}, one entry per supplied id.'
+    'in the form {"decisions":[{"id":12345,"kind":"uncertain","reason":"..."}]}. '
+    "Copy each supplied numeric id exactly once. Do not renumber or reorder ids."
 )
+
+
+@dataclass(frozen=True)
+class Sample:
+    """Bind decisions to this request without exposing account or mailbox identifiers."""
+
+    subject: str
+    text: str
+    mid: str
+    id: int = field(default_factory=lambda: secrets.randbits(48))
 
 
 def prompt(items):
@@ -46,15 +61,16 @@ def prompt(items):
         + "\n"
         + json.dumps(
             [
-                {"id": i, "subject": item.subject, "body": item.text}
-                for i, item in enumerate(items)
+                {"id": item.id, "subject": item.subject, "body": item.text}
+                for item in items
             ],
             ensure_ascii=False,
         )
     )
 
 
-def verdicts(value, count):
+def verdicts(value, expected_ids):
+    count = len(expected_ids)
     fallback = [("review", "Неполный или неоднозначный ответ модели")] * count
     entries = value.get("decisions") if isinstance(value, dict) else None
     if not isinstance(entries, list) or len(entries) != count:
@@ -66,7 +82,7 @@ def verdicts(value, count):
         key = entry["id"]
         if (
             type(key) is not int
-            or not 0 <= key < count
+            or key not in expected_ids
             or key in result
             or not isinstance(entry["reason"], str)
         ):
@@ -76,7 +92,7 @@ def verdicts(value, count):
             "trash" if entry["kind"] == "advertisement" and reason else "review",
             reason or "Модель не указала причину",
         )
-    return [result[i] for i in range(count)]
+    return [result[i] for i in expected_ids]
 
 
 def binary():
@@ -380,7 +396,7 @@ def capacity(data, weekly, now):
 
 async def model_name(proxy):
     models = await proxy.pages("model/list")
-    for marker in ("mini", "sol"):
+    for marker in ("nano", "luna", "mini", "sol"):
         for model in models:
             if (
                 not model.get("hidden")
@@ -449,7 +465,9 @@ async def classify(model, item, owner=None):
             start_new_session=os.name != "nt",
         )
         try:
-            await asyncio.wait_for(proc.communicate(prompt(item).encode()), 90)
+            await asyncio.wait_for(
+                proc.communicate(prompt(item).encode()), CLASSIFICATION_TIMEOUT
+            )
             if proc.returncode or not output.is_file():
                 raise Problem("Классификатор Codex не вернул решение.")
             return json.loads(output.read_text(encoding="utf-8"))

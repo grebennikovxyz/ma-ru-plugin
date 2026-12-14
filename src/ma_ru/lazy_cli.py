@@ -232,7 +232,7 @@ def ensure_watch():
         else {"start_new_session": True}
     )
     subprocess.Popen(
-        [sys.executable, "-m", "ma_ru.cli", "lazy", "watch"],
+        [sys.executable, "-I", "-B", "-m", "ma_ru.cli", "lazy", "watch"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

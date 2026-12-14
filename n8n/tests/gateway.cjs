@@ -47,12 +47,13 @@ async function execute(operation, parameters, token) {
   const denied = await execute('list_accounts', {}, 'invalid');
   assert.match(denied.error, /HTTP 401/);
   const source = new MaRuTrigger();
-  const poll = () => source.poll.call(context('', {
-    account: 'fixture@example.org', feed: 'orders', folder: 'INBOX', limit: 1, include_existing: true,
+  const poll = (feed = 'orders', folder = 'INBOX') => source.poll.call(context('', {
+    account: 'fixture@example.org', feed, folder, limit: 1, include_existing: true,
   }, token));
-  const ack = async batch => (await execute('acknowledge_batch', {
+  const ack = async (batch, decision = {}) => (await execute('acknowledge_batch', {
     acknowledge_batch_account: batch.account, acknowledge_batch_folder: batch.folder,
     acknowledge_batch_feed: batch.feed, acknowledge_batch_receipt: batch.receipt,
+    ...decision,
   }, token)).result.advanced;
   const first = (await poll())[0][0].json;
   assert.equal(first.messages.length, 1);
@@ -65,7 +66,17 @@ async function execute(operation, parameters, token) {
   assert.equal((await poll())[0][0].json.receipt, second.receipt);
   assert.equal(await ack(second), true);
   assert.equal(await poll(), null);
-  console.log('Verified HTTPS account list, rejected credential, polling trigger, retries, explicit and stale acknowledgements.');
+  const moved = (await poll('moved', 'Orders'))[0][0].json;
+  assert.deepEqual(moved.messages, []);
+  assert.deepEqual(moved.missing_uids, [1]);
+  assert.equal(await ack(moved), false);
+  assert.equal(await ack(moved, { acknowledge_batch_skip_missing_uids: '[1]' }), true);
+  assert.equal(await poll('moved', 'Orders'), null);
+  const legacy = (await poll('legacy'))[0][0].json;
+  assert.equal(legacy.legacy_gap, true);
+  assert.equal(await ack(legacy), false);
+  assert.equal(await ack(legacy, { acknowledge_batch_confirm_legacy_gap: true }), true);
+  console.log('Verified HTTPS credential checks, trigger retries, stale receipts, missing UIDs and legacy gaps.');
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
