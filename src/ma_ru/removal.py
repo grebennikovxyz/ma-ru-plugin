@@ -48,19 +48,43 @@ def inspect(client, acc, groups, folder, role):
     sensitive = (
         role in {"trash", "spam"}
         or not trash
+        or not spam
         or dest.casefold() in {trash.casefold(), (spam or "").casefold()}
     )
     return dest, result, sensitive
 
 
-def move_uids(client, uids, dest):
+def move_uids(client, uids, dest, *, before_delete=None):
     if client.has_capability("MOVE"):
+        if before_delete:
+            before_delete()
         return client.move(uids, dest)
     elif client.has_capability("UIDPLUS"):
         reply = client.copy(uids, dest)
         try:
+            if before_delete:
+                flags = client.get_flags(uids)
+                if set(flags) != set(uids):
+                    raise Problem(
+                        "Выборка изменилась после копирования. Проверьте обе папки."
+                    )
+                newly_deleted = [
+                    uid
+                    for uid in uids
+                    if rb"\deleted" not in {flag.lower() for flag in flags[uid]}
+                ]
+                before_delete()
             client.add_flags(uids, [r"\Deleted"], silent=True)
+            if before_delete:
+                try:
+                    before_delete(expunge=True)
+                except Exception:
+                    if newly_deleted:
+                        client.remove_flags(newly_deleted, [r"\Deleted"], silent=True)
+                    raise
             client.uid_expunge(uids)
+        except Problem:
+            raise
         except (imaplib.IMAP4.error, OSError, ValueError):
             raise Problem(
                 "Копия уже создана. Проверьте обе папки перед повтором перемещения."
@@ -124,6 +148,8 @@ async def move(refs, folder, role, ctx, connect):
         needs_consent = len(snapshot) > 1 and sensitive
     if needs_consent:
         await confirm_snapshot(ctx, acc.email, dest, snapshot)
+    with database() as db:
+        access = access_key(db, acc.email)
     with connect(current(acc.email, "organize")) as client:
         if inspect(client, acc, groups, folder, role) != (dest, snapshot, sensitive):
             raise Problem("Выборка изменилась. Повторите поиск.")
@@ -134,16 +160,39 @@ async def move(refs, folder, role, ctx, connect):
             if set(client.get_flags(uids)) != set(uids):
                 raise Problem("Выборка изменилась. Проверьте папки перед повтором.")
             if dest != subset[0].folder:
-                reply = move_uids(client, uids, dest)
+                check = move_guard(client, acc.email, access, subset[0].folder, dest)
+                reply = move_uids(client, uids, dest, before_delete=check)
                 record_move(acc.email, dest, len(uids), reply)
             moved.extend(r.model_dump() for r in subset)
     return {"destination": dest, "uids": [r["uid"] for r in moved], "messages": moved}
 
 
-def cleanup(acc, role, days, connect=mailbox):
+def access_key(db, email, *, preview=False):
+    row = db.execute(
+        "SELECT mode,secret FROM accounts WHERE email=?", (email,)
+    ).fetchone()
+    if not row or (not preview and row["mode"] not in {"organize", "send"}):
+        raise Problem("Нет разрешения на изменение почты.")
+    return row["secret"]
+
+
+def move_guard(client, email, access, source, destination):
+    def check(*, expunge=False):
+        folders.allow(email, source, client)
+        folders.allow(email, destination, client)
+        with database() as db:
+            if access_key(db, email) != access:
+                raise Problem("Подключение изменилось. Проверьте обе папки.")
+
+    return check
+
+
+def cleanup(acc, role, days, connect=mailbox, *, preview=False):
     threshold = (
         days if days is not None else {"spam": 0, "trash": 10, "drafts": 7}[role]
     )
+    with database() as db:
+        original_access = access_key(db, acc.email, preview=preview)
     with connect(acc) as client:
         folder = folders.verified_role(client, role)
         if not folder:
@@ -153,12 +202,15 @@ def cleanup(acc, role, days, connect=mailbox):
         folders.allow(acc.email, folder, client)
         if not client.has_capability("UIDPLUS"):
             raise Problem("Точная очистка требует UIDPLUS.")
-        info = client.select_folder(folder, readonly=False)
+        info = client.select_folder(folder, readonly=preview)
         validity = info[b"UIDVALIDITY"]
         uids = list(mail.uid_pages(client, info[b"UIDNEXT"], ["ALL"]))
         now = time.time()
         deleted = 0
         protected = 0
+        eligible = 0
+        size_bytes = 0
+        unknown_sizes = 0
         # UIDVALIDITY+UID is immutable; editing a stored IMAP draft creates a new UID.
         # Even INTERNALDATE may have been preserved by COPY into Trash or Drafts.
         from itertools import batched
@@ -166,7 +218,9 @@ def cleanup(acc, role, days, connect=mailbox):
         for group in batched(uids, 100):
             folders.allow(acc.email, folder, client)
             with database() as db:
-                db.execute("BEGIN IMMEDIATE")
+                db.execute("BEGIN" if preview else "BEGIN IMMEDIATE")
+                if access_key(db, acc.email, preview=preview) != original_access:
+                    raise Problem("Подключение изменилось. Проверьте права на ящик.")
                 rules = {
                     r["folder"]: (r["mode"], r["delimiter"])
                     for r in db.execute(
@@ -175,10 +229,11 @@ def cleanup(acc, role, days, connect=mailbox):
                 }
                 if folders.blocked(folder, rules):
                     raise Problem("Доступ к папке запрещён.")
-                db.executemany(
-                    "INSERT OR IGNORE INTO observed_uids VALUES(?,?,?,?,?)",
-                    [(acc.email, folder, validity, uid, now) for uid in group],
-                )
+                if not preview:
+                    db.executemany(
+                        "INSERT OR IGNORE INTO observed_uids VALUES(?,?,?,?,?)",
+                        [(acc.email, folder, validity, uid, now) for uid in group],
+                    )
                 candidates = []
                 for uid in group:
                     ref = mail.Ref(
@@ -189,8 +244,22 @@ def cleanup(acc, role, days, connect=mailbox):
                         and db.execute(
                             """SELECT 1 FROM delivery_jobs WHERE email=? AND draft_ref=?
                         AND state IN ('queued','dispatching','stopped','saving_draft','uncertain')
-                        UNION ALL SELECT 1 FROM draft_origins WHERE email=? AND ref=? AND protected>0 LIMIT 1""",
-                            (acc.email, ref, acc.email, ref),
+                        UNION ALL SELECT 1 FROM draft_origins WHERE email=? AND ref=? AND protected>0
+                        UNION ALL SELECT 1 FROM revisions WHERE email=? AND folder=? AND validity=? AND uid=? AND result IS NULL
+                        UNION ALL SELECT 1 FROM delivery_jobs WHERE email=? AND state='saving_draft'
+                            AND json_extract(result, '$.previous_ref')=? LIMIT 1""",
+                            (
+                                acc.email,
+                                ref,
+                                acc.email,
+                                ref,
+                                acc.email,
+                                folder,
+                                validity,
+                                uid,
+                                acc.email,
+                                ref,
+                            ),
                         ).fetchone()
                     ):
                         protected += 1
@@ -198,8 +267,10 @@ def cleanup(acc, role, days, connect=mailbox):
                     observed = db.execute(
                         "SELECT observed FROM observed_uids WHERE email=? AND folder=? AND validity=? AND uid=?",
                         (acc.email, folder, validity, uid),
-                    ).fetchone()[0]
-                    if threshold == 0 or now - observed > threshold * 86400:
+                    ).fetchone()
+                    if threshold == 0 or (
+                        observed and now - observed[0] > threshold * 86400
+                    ):
                         candidates.append(uid)
                 if candidates and role == "drafts":
                     pending_ids = {
@@ -209,6 +280,13 @@ def cleanup(acc, role, days, connect=mailbox):
                             (acc.email,),
                         )
                     }
+                    pending_ids.update(
+                        row[0]
+                        for row in db.execute(
+                            "SELECT message_id FROM revisions WHERE email=? AND folder=? AND result IS NULL",
+                            (acc.email, folder),
+                        )
+                    )
                     pending_ids.discard(None)
                     if pending_ids:
                         headers = client.fetch(candidates, [mail.HEADER_PEEK])
@@ -223,7 +301,16 @@ def cleanup(acc, role, days, connect=mailbox):
                         ]
                         protected += len(candidates) - len(safe)
                         candidates = safe
-                if candidates:
+                eligible += len(candidates)
+                if preview and candidates:
+                    sizes = client.fetch(candidates, ["RFC822.SIZE"])
+                    for uid in candidates:
+                        size = sizes.get(uid, {}).get(b"RFC822.SIZE")
+                        if size is None:
+                            unknown_sizes += 1
+                        else:
+                            size_bytes += size
+                elif candidates:
                     client.add_flags(candidates, [r"\Deleted"], silent=True)
                     client.uid_expunge(candidates)
                     deleted += len(candidates)
@@ -239,4 +326,11 @@ def cleanup(acc, role, days, connect=mailbox):
         "observed": len(uids),
         "deleted": deleted,
         "protected": protected,
+        "preview": preview,
+        "eligible": eligible,
+        **(
+            {"size_bytes": size_bytes, "unknown_sizes": unknown_sizes}
+            if preview
+            else {}
+        ),
     }

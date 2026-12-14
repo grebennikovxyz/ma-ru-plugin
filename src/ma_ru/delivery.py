@@ -135,6 +135,27 @@ def previous(db, email, request, digest):
         }
 
 
+def check_draft_ready(db, draft, msg):
+    # A lost APPEND response leaves a new draft without its provenance until recovery.
+    marker = str(msg.get("Message-ID", ""))
+    if db.execute(
+        """SELECT 1 FROM revisions WHERE email=? AND folder=? AND result IS NULL
+            AND ((validity=? AND uid=?) OR message_id=?)
+           UNION ALL SELECT 1 FROM delivery_jobs WHERE email=? AND state='saving_draft'
+            AND json_extract(result,'$.check_drafts_for')=? LIMIT 1""",
+        (
+            draft.account,
+            draft.folder,
+            draft.validity,
+            draft.uid,
+            marker,
+            draft.account,
+            marker,
+        ),
+    ).fetchone():
+        raise Problem("Правка ещё не завершена. Повторите сохранение черновика.")
+
+
 async def enqueue(acc, request, fingerprint, msg, sources, draft, ctx, client):
     request = str(request)
     digest = hashlib.sha256(fingerprint).hexdigest()
@@ -142,6 +163,8 @@ async def enqueue(acc, request, fingerprint, msg, sources, draft, ctx, client):
     allowed(sources)
     with database() as db:
         found = previous(db, acc.email, request, digest)
+        if draft and not found:
+            check_draft_ready(db, draft, msg)
     if found:
         if found["state"] == "queued":
             spawn(found["job_id"])
@@ -162,7 +185,7 @@ async def enqueue(acc, request, fingerprint, msg, sources, draft, ctx, client):
             with mailbox(current(s.account)) as origin:
                 sender = mail.reply_source(origin, s, current(s.account))
             original = {a for a, _ in knowledge.addresses(sender, ("From",))}
-            reply_targets = {a for a, _ in knowledge.addresses(msg, ("To",))}
+            reply_targets = {a.lower() for a in recipients}
             if not reply_targets.issubset(original):
                 risks.append("Получатель ответа отличается от From исходного письма.")
     if draft:
@@ -194,6 +217,7 @@ async def enqueue(acc, request, fingerprint, msg, sources, draft, ctx, client):
         if found:
             return found
         if draft:
+            check_draft_ready(db, draft, msg)
             protection = db.execute(
                 "SELECT protected FROM draft_origins WHERE ref=?",
                 (draft.model_dump_json(),),
@@ -233,7 +257,7 @@ async def enqueue(acc, request, fingerprint, msg, sources, draft, ctx, client):
     return result
 
 
-def stop(email, job):
+def stop(email, job, *, edit_patch=None):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(
@@ -248,7 +272,10 @@ def stop(email, job):
                 (str(job),),
             )
         elif row[0] == "edited":
-            saved_ref = mail.Ref(**json.loads(row["result"])["ref"]).model_dump_json()
+            saved = json.loads(row["result"])
+            if edit_patch is not None and duplicate_edit(saved, edit_patch):
+                return {"job_id": str(job), "state": "edited"}
+            saved_ref = mail.Ref(**saved["ref"]).model_dump_json()
             db.execute(
                 "UPDATE delivery_jobs SET state='stopped',due=NULL WHERE email=? AND draft_ref=? AND state='queued'",
                 (email, saved_ref),
@@ -256,6 +283,24 @@ def stop(email, job):
         elif row[0] not in ("stopped", "edited", "saving_draft"):
             raise Problem("Отменить уже нельзя. Проверьте статус отправки.")
     return {"job_id": str(job), "state": "stopped" if row[0] == "queued" else row[0]}
+
+
+def forget_stopped_copy(email, job):
+    """Erase the local MIME payload, retaining the cancellation and retry receipt."""
+    with worker_lock(str(job), prefix="edit") as owner:
+        if not owner:
+            raise Problem("Сохранение правок ещё выполняется.")
+        with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute(
+                """UPDATE delivery_jobs SET mime=NULL
+                   WHERE email=? AND id=? AND state='stopped'""",
+                (email, str(job)),
+            ).rowcount:
+                raise Problem(
+                    "Можно удалить только копию остановленной отправки этого ящика."
+                )
+    return {"job_id": str(job), "state": "stopped", "copy_removed": True}
 
 
 def listing(email, job=None):
@@ -275,13 +320,23 @@ def listing(email, job=None):
     return result
 
 
+def edit_digest(patch):
+    return hashlib.sha256(json.dumps(patch, sort_keys=True).encode()).hexdigest()
+
+
+def duplicate_edit(saved, patch):
+    return not any(v is not None for v in patch.values()) or saved.get(
+        "edit_digest"
+    ) == edit_digest(patch)
+
+
 def edit(account, job, patch):
     job = str(job)
-    stop(current(account).email, job)
     acc = current(account, "organize")
     with worker_lock(job, prefix="edit") as owner:
         if not owner:
-            raise Problem("Отправка остановлена. Сохранение правок ещё выполняется.")
+            raise Problem("Сохранение правок ещё выполняется.")
+        stop(acc.email, job, edit_patch=patch)
         return edit_locked(acc, job, patch)
 
 
@@ -318,6 +373,8 @@ def edit_locked(acc, job, patch):
                     "folder": folder,
                     "from": acc.email,
                     "to": marker["to"],
+                    "cc": marker.get("cc", []),
+                    "bcc": marker.get("bcc", []),
                     "subject": item["Subject"],
                     "edit_digest": marker["edit_digest"],
                 }
@@ -342,18 +399,17 @@ def edit_locked(acc, job, patch):
                 )
         return edit_locked(acc, job, patch)
     prior_ref = None
-    patch_key = hashlib.sha256(json.dumps(patch, sort_keys=True).encode()).hexdigest()
+    patch_key = edit_digest(patch)
     if row["state"] == "edited":
         saved = json.loads(row["result"])
-        if (
-            not any(v is not None for v in patch.values())
-            or saved.get("edit_digest") == patch_key
-        ):
+        if duplicate_edit(saved, patch):
             return {k: v for k, v in saved.items() if k != "edit_digest"}
         prior_ref = mail.Ref(**saved["ref"])
         with mailbox(acc) as client:
             msg = mail.raw_message(client, prior_ref, acc)
     else:
+        if row["mime"] is None:
+            raise Problem("Локальная копия письма удалена. Создайте новое письмо.")
         msg = mail.PARSER.parsebytes(row["mime"])
     for key, val in patch.items():
         if val is None:
@@ -380,7 +436,7 @@ def edit_locked(acc, job, patch):
             "previous_result": row["result"],
             "previous_ref": prior_ref.model_dump_json() if prior_ref else None,
             "edit_digest": patch_key,
-            "to": preview(msg)["to"],
+            **{k: v for k, v in preview(msg).items() if k in ("to", "cc", "bcc")},
         }
     )
     with database() as db:
@@ -546,9 +602,24 @@ def dispatch(row, last_tick, awake_tick=None):
             (job, now),
         ).rowcount:
             return
+
+    def before_submit(db):
+        # SMTP login can outlive an owner's change of permissions.
+        if (
+            permissions(db) != snapshot
+            or not db.execute(
+                "SELECT 1 FROM delivery_jobs WHERE id=? AND state='dispatching'", (job,)
+            ).fetchone()
+        ):
+            raise Problem("Права или подключение изменились. Отправка остановлена.")
+
     try:
         result = outbox.submit_digest(
-            acc, row["request"], row["digest"], mail.PARSER.parsebytes(row["mime"])
+            acc,
+            row["request"],
+            row["digest"],
+            mail.PARSER.parsebytes(row["mime"]),
+            before_submit=before_submit,
         )
     except Exception as exc:  # noqa: BLE001 - Check the durable SMTP receipt even on an unexpected failure.
         with database() as db:

@@ -215,7 +215,12 @@ def test_v030_smtp_receipts_survive_upgrade_without_queueing(env):
     acc, _ = env
     letter = outbox.Letter(to=["buyer@example.org"], subject="Order", text="One")
     key = uuid4()
-    digest = hashlib.sha256(letter.model_dump_json().encode()).hexdigest()
+    # Existing receipts predate reply-all and selective forwarding fields.
+    digest = hashlib.sha256(
+        letter.model_dump_json(
+            exclude={"reply_all", "forward_inline", "forward_attachments"}
+        ).encode()
+    ).hexdigest()
     result = {
         "message_id": "<legacy@example.org>",
         "accepted": ["buyer@example.org"],
