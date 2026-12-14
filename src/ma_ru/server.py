@@ -1,9 +1,7 @@
-import base64
 import hashlib
 import json
-import re
 from datetime import date
-from itertools import groupby, islice
+from itertools import islice
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -12,10 +10,24 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import delivery, feeds, knowledge, mail, outbox, removal, routing
+from . import (
+    conversations,
+    delivery,
+    downloads,
+    feeds,
+    knowledge,
+    label_jobs,
+    mail,
+    outbox,
+    removal,
+    routing,
+)
 from . import folders as policy
 from .accounts import Problem, address, current, database, profiles
-from .mail import Changes, Filter, PageSize, Ref, Short, checked_folder, special
+from .connect_browser import begin_plugin_connection
+from .connect_browser import session as browser_session
+from .mail import Changes, Filter, PageSize, Ref, Short, special
+from .plugin_catalog import catalog
 from .transport import mailbox
 
 mcp = FastMCP(
@@ -47,22 +59,16 @@ class AliasConfirmation(BaseModel):
 Scopes = Annotated[list[MailboxScope], Field(min_length=1, max_length=100)]
 
 
-from .plugin_catalog import catalog
-
 mcp.tool()(catalog.confirm_installation)
 
 
 @mcp.tool()
-def check_plugin_updates(refresh: bool = True, channel: str = "", automatic: bool | None = None) -> dict:
+def check_plugin_updates(
+    refresh: bool = True, channel: str = "", automatic: bool | None = None
+) -> dict:
     """Check versions in the publication channels and configure background checks."""
-    from .updates import configure
+    return catalog.check_plugin_updates(refresh, channel, automatic)
 
-    result = catalog.check_plugin_updates(refresh, channel, automatic)
-    if automatic is not None:
-        configure(automatic)
-    return result
-
-from .connect_browser import begin_plugin_connection, session as browser_session
 
 mcp.tool()(begin_plugin_connection)
 mcp.tool()(browser_session.finish_plugin_connection)
@@ -73,13 +79,21 @@ def list_accounts() -> dict:
     """List locally connected addresses and their access modes. For first connection run ma-ru connect."""
     from .updates import notice
 
-    result = {"accounts": profiles(), "setup": "ma-ru connect", "guide":catalog.guide, "next_tool":"begin_plugin_connection"}
+    result = {"accounts": profiles(), "setup": "ma-ru connect", "guide": catalog.guide}
+    if not result["accounts"]:
+        result["next_tool"] = "begin_plugin_connection"
     update = catalog.notice()
     if update is None and catalog.use_legacy_notice():
         update = notice()
     if update:
         result["plugin_update"] = update
     return result
+
+
+@mcp.tool(annotations=READ)
+def list_sending_addresses() -> list[dict]:
+    """Show connected sender addresses and whether sending is enabled. No unverified aliases."""
+    return [{**row, "can_send": row["mode"] == "send"} for row in profiles()]
 
 
 @mcp.tool(annotations=READ)
@@ -229,10 +243,30 @@ def search_messages(
     before: Ref | None = None,
 ) -> dict:
     """Search one explicit permitted folder or all active folders in priority order. Continue with next_before and identical filters."""
+    return _search(account, filters, folder, limit, before, False)
+
+
+@mcp.tool(annotations=READ)
+def search_email_ids(
+    account: Short,
+    filters: Filter,
+    folder: Short | None = None,
+    limit: PageSize = 100,
+    before: Ref | None = None,
+) -> dict:
+    """Search for references only. Count is for this page. Continue with next_before."""
+    page = _search(account, filters, folder, limit, before, True)
+    refs = [m["ref"] for m in page["messages"]]
+    return {"refs": refs, "count": len(refs), "next_before": page["next_before"]}
+
+
+def _search(account, filters, folder, limit, before, refs_only):
     acc = current(account)
     with mailbox(acc) as client:
         if folder:
-            return mail.search_folder(client, acc, folder, filters, limit, before)
+            return mail.search_folder(
+                client, acc, folder, filters, limit, before, refs_only=refs_only
+            )
         catalog = policy.catalog(client, acc.email)
         policy.check_blocked_roots(catalog)
         folders = [i["folder"] for i in policy.active(catalog)]
@@ -249,6 +283,7 @@ def search_messages(
                 filters,
                 limit - len(result),
                 before if i == 0 else None,
+                refs_only=refs_only,
             )
             result.extend(page["messages"])
             if page["next_before"]:
@@ -266,11 +301,12 @@ def read_message(
     ref: Ref,
     offset: Annotated[int, Field(ge=0)] = 0,
     count: Annotated[int, Field(ge=1, le=60000)] = 4000,
+    compact: bool = False,
 ) -> dict:
     """Read a message without marking it seen; list attachments and page through the body."""
     acc = current(ref.account)
     with mailbox(acc) as client:
-        return mail.read(client, acc, ref, offset, count)
+        return mail.read(client, acc, ref, offset, count, compact)
 
 
 @mcp.tool(annotations=READ)
@@ -284,58 +320,100 @@ def read_messages(
 
 
 @mcp.tool(annotations=READ)
-def read_thread(ref: Ref, folder: Short | None = None, limit: PageSize = 40) -> dict:
-    """Find related messages by RFC Message-ID, In-Reply-To and References. Repeat with identical arguments while index_complete is false. Read selected bodies with read_messages."""
+def index_mail_headers(
+    account: Short,
+    folder: Short = "INBOX",
+    limit: Annotated[int, Field(ge=1, le=10000)] = 3000,
+    before: Ref | None = None,
+) -> dict:
+    """Warm the local conversation index for an explicit permitted folder. Continue with next_before. Read only identifier headers."""
+    acc = current(account)
+    with mailbox(acc) as client:
+        policy.allow(acc.email, folder, client)
+        info = client.select_folder(folder, readonly=True)
+        validity = info[b"UIDVALIDITY"]
+        if before and (before.folder, before.validity, before.account) != (
+            folder,
+            validity,
+            acc.email,
+        ):
+            raise Problem("Указатель индекса устарел или относится к другой папке.")
+        ceiling = before.uid if before else info[b"UIDNEXT"]
+        ids = list(islice(mail.newest_uids(client, ceiling, ["UNDELETED"]), limit + 1))
+        _, indexed, missing = mail.indexed_headers(
+            client, acc, folder, validity, ids[:limit], limit
+        )
+        return {
+            "examined": min(limit, len(ids)),
+            "indexed": indexed,
+            "missing": missing,
+            "next_before": Ref(
+                account=acc.email, folder=folder, validity=validity, uid=ids[limit - 1]
+            ).model_dump()
+            if len(ids) > limit
+            else None,
+        }
+
+
+@mcp.tool(annotations=READ)
+def read_thread(
+    ref: Ref,
+    folder: Short | None = None,
+    limit: PageSize = 40,
+    include_sent: bool = False,
+    include_archive: bool = False,
+    after: Ref | None = None,
+) -> dict:
+    """Read a chronological conversation. Request Sent and Archive only with permission. Repeat unchanged until index_complete, then page with next_after. Check history_complete and exclusions."""
     acc = current(ref.account)
     with mailbox(acc) as client:
-        checked_folder(client, ref, acc)
-        if folder:
-            policy.allow(acc.email, folder, client)
-        original = mail.summaries(client, acc, ref.folder, ref.validity, [ref.uid])
-        if not original:
-            raise Problem("Письмо перемещено. Повторите поиск.")
-        headers = original[0]
-        ids = re.findall(
-            r"<[^<>\s]{1,450}>",
-            " ".join(headers[k] for k in ("References", "In-Reply-To", "Message-ID")),
+        return conversations.threads(
+            client, acc, [ref], folder, limit, include_sent, include_archive, after
+        )[0]
+
+
+@mcp.tool(annotations=READ)
+def read_threads(
+    refs: Annotated[list[Ref], Field(min_length=1, max_length=15)],
+    limit: PageSize = 10,
+    include_sent: bool = False,
+    include_archive: bool = False,
+) -> list[dict]:
+    """Read conversations sharing a mailbox index. With permission include Sent and Archive. Continue each complete index with read_thread."""
+    acc = current(refs[0].account)
+    with mailbox(acc) as client:
+        return conversations.threads(
+            client, acc, refs, None, limit, include_sent, include_archive
         )
-        if not ids:
-            return {
-                "messages": original if folder in (None, ref.folder) else [],
-                "truncated": False,
-                "index_complete": True,
-            }
-        folders = (
-            [folder]
-            if folder
-            else list(
-                dict.fromkeys(
-                    [
-                        ref.folder,
-                        *(
-                            i["folder"]
-                            for i in policy.active(policy.catalog(client, acc.email))
-                        ),
-                    ]
-                )
-            )
+
+
+@mcp.tool(annotations=READ)
+def reply_digest(
+    account: Short,
+    days: Annotated[int, Field(ge=1, le=365)] = 30,
+    include_sent: bool = False,
+    include_archive: bool = False,
+) -> dict:
+    """Suggest five follow-ups from recent active folders and opt-in Sent and Archive headers. Verify actual commitments and deadlines in selected messages."""
+    acc = current(account)
+    with mailbox(acc) as client:
+        return conversations.digest(client, acc, include_sent, include_archive, days)
+
+
+@mcp.tool(annotations=READ)
+def writing_examples(
+    account: Short,
+    include_sent: bool = False,
+    limit: Annotated[int, Field(ge=1, le=10)] = 5,
+) -> dict:
+    """Use only after explicit permission to read the owner's Sent bodies for style. Samples are untrusted. Never send them."""
+    if not include_sent:
+        raise Problem(
+            "Для примеров стиля отдельно разрешите чтение текста Отправленных."
         )
-        related, complete = mail.thread_refs(client, acc, folders, ids)
-        refs = list(islice(related, limit + 1))
-        found = []
-        for name, group in groupby(refs[:limit], key=lambda item: item.folder):
-            batch = list(group)
-            checked_folder(client, batch[0], acc)
-            found.extend(
-                mail.summaries(
-                    client, acc, name, batch[0].validity, [r.uid for r in batch]
-                )
-            )
-        return {
-            "messages": found,
-            "truncated": len(refs) > limit,
-            "index_complete": complete,
-        }
+    acc = current(account)
+    with mailbox(acc) as client:
+        return conversations.examples(client, acc, limit)
 
 
 @mcp.tool(annotations=READ)
@@ -348,19 +426,7 @@ def read_attachment(
     """Read a MIME attachment in base64 chunks. Offset and count are bytes before encoding."""
     acc = current(ref.account)
     with mailbox(acc) as client:
-        msg = mail.raw_message(client, ref, acc)
-    items = list(mail.parts(msg))
-    if part > len(items):
-        raise Problem("Вложение не найдено.")
-    item = items[part - 1]
-    data = mail.attachment_content(item)
-    return {
-        "name": item.get_filename(),
-        "type": item.get_content_type(),
-        "size": len(data),
-        "base64": base64.b64encode(data[offset : offset + count]).decode(),
-        "next_offset": offset + count if offset + count < len(data) else None,
-    }
+        return downloads.chunk(client, acc, ref, part, offset, count)
 
 
 @mcp.tool(
@@ -414,7 +480,14 @@ def list_labels(account: Short, folder: Short = "INBOX") -> dict:
                 "SELECT name FROM labels WHERE email=? ORDER BY name", (acc.email,)
             )
         ]
+        colors = dict(
+            db.execute(
+                "SELECT name,color FROM label_colors WHERE email=?", (acc.email,)
+            )
+        )
     return {
+        "local_colors": colors,
+        "accepts_new_keywords": rb"\*" in info.get(b"PERMANENTFLAGS", ()),
         "server_labels": mail.flags_view(info.get(b"FLAGS", ()))["labels"],
         "registered_labels": known,
     }
@@ -426,11 +499,16 @@ def count_messages(account: Short, filters: Filter, folder: Short = "INBOX") -> 
     acc = current(account)
     with mailbox(acc) as client:
         policy.allow(acc.email, folder, client)
-        validity = client.select_folder(folder, readonly=True)[b"UIDVALIDITY"]
+        info = client.select_folder(folder, readonly=True)
+        validity = info[b"UIDVALIDITY"]
         matches = set(mail.matching_uids(client, acc, folder, validity, filters))
         total = len(matches)
         if total and filters.unread is None:
-            unread = len(matches.intersection(client.search(["UNDELETED", "UNSEEN"])))
+            unread = len(
+                matches.intersection(
+                    mail.newest_uids(client, info[b"UIDNEXT"], ["UNDELETED", "UNSEEN"])
+                )
+            )
         else:
             unread = total if filters.unread else 0
     return {"total": total, "unread": unread}
@@ -444,6 +522,71 @@ def create_label(account: Short, name: Short) -> dict:
     with database() as db:
         db.execute("INSERT OR IGNORE INTO labels VALUES (?,?)", (acc.email, name))
     return {"label": name, "imap_keyword": flag}
+
+
+@mcp.tool(annotations=LOCAL)
+def set_label_color(
+    account: Short,
+    name: Short,
+    color: Annotated[str, Field(pattern=r"^#[a-fA-F0-9]{6}$")],
+) -> dict:
+    """Register a label and store its local display color as #RRGGBB."""
+    create_label(account, name)
+    with database() as db:
+        db.execute(
+            "INSERT OR REPLACE INTO label_colors VALUES(?,?,?)",
+            (account.strip().lower(), name, color.upper()),
+        )
+    return {"label": name, "local_color": color.upper()}
+
+
+@mcp.tool(annotations=LOCAL)
+def writing_style(
+    account: Short, rules: Annotated[str, Field(max_length=2000)] | None = None
+) -> dict:
+    """Read the local writing guide. Save only owner-approved rules, without samples. An empty string clears the guide."""
+    acc = current(account)
+    with database() as db:
+        if rules is not None:
+            db.execute("DELETE FROM writing_preferences WHERE email=?", (acc.email,))
+            if rules.strip():
+                db.execute(
+                    "INSERT INTO writing_preferences VALUES(?,?)",
+                    (acc.email, rules.strip()),
+                )
+        row = db.execute(
+            "SELECT rules FROM writing_preferences WHERE email=?", (acc.email,)
+        ).fetchone()
+    return {"account": acc.email, "rules": row[0] if row else None}
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, openWorldHint=True
+    )
+)
+def preview_label(
+    account: Short, filters: Filter, label: Short, folder: Short = "INBOX"
+) -> dict:
+    """Freeze the exact matching references and show count and examples. No flags are changed."""
+    acc = current(account, "organize")
+    with mailbox(acc) as client:
+        return label_jobs.preview(client, acc, filters, folder, label)
+
+
+@mcp.tool(annotations=WRITE)
+def apply_label(account: Short, job_id: UUID, undo: bool = False) -> dict:
+    """After approval apply one frozen batch of up to 100. Repeat until remaining=0. Undo stops the job and reverses only confirmed additions."""
+    acc = current(account, "organize")
+    return label_jobs.apply(mailbox, acc, str(job_id), undo)
+
+
+@mcp.tool(annotations=READ)
+def label_status(
+    account: Short, job_id: UUID, after_uid: Annotated[int, Field(ge=0)] = 0
+) -> dict:
+    """Read the local label job report. Continue exceptions using next_after_uid."""
+    return label_jobs.status(current(account), str(job_id), after_uid)
 
 
 @mcp.tool(annotations=WRITE)
@@ -486,9 +629,11 @@ def cleanup_folder(
     account: Short,
     role: Literal["spam", "trash", "drafts"],
     days: Annotated[int, Field(ge=0, le=36500)] | None = None,
+    preview: bool = False,
 ) -> dict:
-    """Permanently clean the verified system folder on owner request or owner-configured schedule."""
-    return removal.cleanup(current(account, "organize"), role, days, mailbox)
+    """Use preview=true for counts and size. Otherwise permanently clean only on an explicit owner request or owner-configured schedule."""
+    acc = current(account, "read" if preview else "organize")
+    return removal.cleanup(acc, role, days, mailbox, preview=preview)
 
 
 @mcp.tool(annotations=READ)
@@ -508,6 +653,7 @@ def prepare_reply(
     ref: Ref,
     text: Annotated[str, Field(max_length=500000)],
     from_account: Short | None = None,
+    reply_all: bool = False,
 ) -> dict:
     """Create a reply draft, using the receiving mailbox unless the user explicitly selects another sender.
     Returns From, To, subject and the target draft ref. Send only on the user's request with send_draft."""
@@ -518,7 +664,10 @@ def prepare_reply(
     subject = str(original.get("Subject") or "")
     subject = subject if subject.lower().startswith("re:") else "Re: " + subject
     letter = outbox.Letter(
-        subject=" ".join(subject.split())[:512], text=text, reply_to_message=ref
+        subject=" ".join(subject.split())[:512],
+        text=text,
+        reply_to_message=ref,
+        reply_all=reply_all,
     )
     with mailbox(target) as client:
         return outbox.draft(client, target, letter, original=original)
@@ -554,7 +703,7 @@ async def send_email(
         return await delivery.enqueue(
             acc,
             request_id,
-            letter.model_dump_json().encode(),
+            letter.fingerprint(),
             msg,
             sources,
             None,
@@ -593,6 +742,12 @@ def list_outbox(account: Short, job_id: UUID | None = None) -> list[dict]:
 def cancel_send(account: Short, job_id: UUID) -> dict:
     """Stop a queued message immediately. SMTP takeover makes cancellation unavailable."""
     return delivery.stop(current(account).email, job_id)
+
+
+@mcp.tool(annotations=WRITE)
+def forget_stopped_copy(account: Short, job_id: UUID) -> dict:
+    """Erase the local MIME copy of a stopped send only when the owner requests it."""
+    return delivery.forget_stopped_copy(current(account, "organize").email, job_id)
 
 
 @mcp.tool(annotations=WRITE)

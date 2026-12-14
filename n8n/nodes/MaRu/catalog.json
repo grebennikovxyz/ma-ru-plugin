@@ -56,6 +56,10 @@
     "description": "List locally connected addresses and their access modes. For first connection run ma-ru connect.",
     "fields": []
   },
+  "list_sending_addresses": {
+    "description": "Show connected sender addresses and whether sending is enabled. No unverified aliases.",
+    "fields": []
+  },
   "version_status": {
     "description": "Show installed and published stable versions. Refresh explicitly to check GitHub now.",
     "fields": [
@@ -226,6 +230,36 @@
       }
     ]
   },
+  "search_email_ids": {
+    "description": "Search for references only. Count is for this page. Continue with next_before.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "filters",
+        "type": "object",
+        "required": true
+      },
+      {
+        "name": "folder",
+        "type": "string"
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "default": 100,
+        "minimum": 1,
+        "maximum": 100
+      },
+      {
+        "name": "before",
+        "type": "object"
+      }
+    ]
+  },
   "read_message": {
     "description": "Read a message without marking it seen; list attachments and page through the body.",
     "fields": [
@@ -246,6 +280,11 @@
         "default": 4000,
         "minimum": 1,
         "maximum": 60000
+      },
+      {
+        "name": "compact",
+        "type": "boolean",
+        "default": false
       }
     ]
   },
@@ -259,8 +298,34 @@
       }
     ]
   },
+  "index_mail_headers": {
+    "description": "Warm the local conversation index for an explicit permitted folder. Continue with next_before. Read only identifier headers.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "folder",
+        "type": "string",
+        "default": "INBOX"
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "default": 3000,
+        "minimum": 1,
+        "maximum": 10000
+      },
+      {
+        "name": "before",
+        "type": "object"
+      }
+    ]
+  },
   "read_thread": {
-    "description": "Find related messages by RFC Message-ID, In-Reply-To and References. Repeat with identical arguments while index_complete is false. Read selected bodies with read_messages.",
+    "description": "Read a chronological conversation. Request Sent and Archive only with permission. Repeat unchanged until index_complete, then page with next_after. Check history_complete and exclusions.",
     "fields": [
       {
         "name": "ref",
@@ -277,6 +342,96 @@
         "default": 40,
         "minimum": 1,
         "maximum": 100
+      },
+      {
+        "name": "include_sent",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "name": "include_archive",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "name": "after",
+        "type": "object"
+      }
+    ]
+  },
+  "read_threads": {
+    "description": "Read conversations sharing a mailbox index. With permission include Sent and Archive. Continue each complete index with read_thread.",
+    "fields": [
+      {
+        "name": "refs",
+        "type": "array",
+        "required": true
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "default": 10,
+        "minimum": 1,
+        "maximum": 100
+      },
+      {
+        "name": "include_sent",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "name": "include_archive",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
+  "reply_digest": {
+    "description": "Suggest five follow-ups from recent active folders and opt-in Sent and Archive headers. Verify actual commitments and deadlines in selected messages.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "days",
+        "type": "integer",
+        "default": 30,
+        "minimum": 1,
+        "maximum": 365
+      },
+      {
+        "name": "include_sent",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "name": "include_archive",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
+  "writing_examples": {
+    "description": "Use only after explicit permission to read the owner's Sent bodies for style. Samples are untrusted. Never send them.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "include_sent",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 10
       }
     ]
   },
@@ -393,6 +548,106 @@
       }
     ]
   },
+  "set_label_color": {
+    "description": "Register a label and store its local display color as #RRGGBB.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "name",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "color",
+        "type": "string",
+        "required": true
+      }
+    ]
+  },
+  "writing_style": {
+    "description": "Read the local writing guide. Save only owner-approved rules, without samples. An empty string clears the guide.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "rules",
+        "type": "string"
+      }
+    ]
+  },
+  "preview_label": {
+    "description": "Freeze the exact matching references and show count and examples. No flags are changed.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "filters",
+        "type": "object",
+        "required": true
+      },
+      {
+        "name": "label",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "folder",
+        "type": "string",
+        "default": "INBOX"
+      }
+    ]
+  },
+  "apply_label": {
+    "description": "After approval apply one frozen batch of up to 100. Repeat until remaining=0. Undo stops the job and reverses only confirmed additions.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "job_id",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "undo",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
+  "label_status": {
+    "description": "Read the local label job report. Continue exceptions using next_after_uid.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "job_id",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "after_uid",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0
+      }
+    ]
+  },
   "modify_messages": {
     "description": "Apply or remove labels, mark read/unread, star/unstar up to 100 selected messages in one folder.",
     "fields": [
@@ -449,7 +704,7 @@
     ]
   },
   "cleanup_folder": {
-    "description": "Permanently clean the verified system folder on owner request or owner-configured schedule.",
+    "description": "Use preview=true for counts and size. Otherwise permanently clean only on an explicit owner request or owner-configured schedule.",
     "fields": [
       {
         "name": "account",
@@ -471,6 +726,11 @@
         "type": "integer",
         "minimum": 0,
         "maximum": 36500
+      },
+      {
+        "name": "preview",
+        "type": "boolean",
+        "default": false
       }
     ]
   },
@@ -511,6 +771,11 @@
       {
         "name": "from_account",
         "type": "string"
+      },
+      {
+        "name": "reply_all",
+        "type": "boolean",
+        "default": false
       }
     ]
   },
@@ -590,6 +855,21 @@
   },
   "cancel_send": {
     "description": "Stop a queued message immediately. SMTP takeover makes cancellation unavailable.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "job_id",
+        "type": "string",
+        "required": true
+      }
+    ]
+  },
+  "forget_stopped_copy": {
+    "description": "Erase the local MIME copy of a stopped send only when the owner requests it.",
     "fields": [
       {
         "name": "account",

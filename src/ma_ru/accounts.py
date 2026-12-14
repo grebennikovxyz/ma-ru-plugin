@@ -34,6 +34,7 @@ class Account:
     email: str
     mode: Mode
     password: str = field(repr=False)
+    revision: str | None = field(default=None, repr=False, compare=False)
 
 
 def vault():
@@ -74,12 +75,31 @@ def database():
             CREATE TABLE IF NOT EXISTS labels(
                 email TEXT REFERENCES accounts(email) ON DELETE CASCADE, name TEXT,
                 PRIMARY KEY(email,name));
+            CREATE TABLE IF NOT EXISTS label_colors(
+                email TEXT REFERENCES accounts(email) ON DELETE CASCADE, name TEXT,
+                color TEXT NOT NULL, PRIMARY KEY(email,name));
+            CREATE TABLE IF NOT EXISTS label_jobs(
+                id TEXT PRIMARY KEY, email TEXT REFERENCES accounts(email) ON DELETE CASCADE,
+                connection TEXT NOT NULL, folder TEXT NOT NULL, validity INTEGER NOT NULL,
+                label TEXT NOT NULL, undo INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS label_items(
+                job TEXT REFERENCES label_jobs(id) ON DELETE CASCADE, uid INTEGER,
+                state TEXT NOT NULL DEFAULT 'pending', local INTEGER,
+                PRIMARY KEY(job,uid));
+            CREATE INDEX IF NOT EXISTS label_progress ON label_items(job,state,uid);
+            CREATE TABLE IF NOT EXISTS writing_preferences(
+                email TEXT PRIMARY KEY REFERENCES accounts(email) ON DELETE CASCADE,
+                rules TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS local_tags(
                 email TEXT REFERENCES accounts(email) ON DELETE CASCADE, flag TEXT COLLATE NOCASE,
                 identity TEXT, PRIMARY KEY(email,flag,identity));
             CREATE TABLE IF NOT EXISTS thread_headers(
                 email TEXT REFERENCES accounts(email) ON DELETE CASCADE, folder TEXT,
                 validity INTEGER, uid INTEGER, hashes TEXT NOT NULL,
+                PRIMARY KEY(email,folder,validity,uid));
+            CREATE TABLE IF NOT EXISTS thread_order(
+                email TEXT REFERENCES accounts(email) ON DELETE CASCADE, folder TEXT,
+                validity INTEGER, uid INTEGER, stamp REAL NOT NULL, owner INTEGER NOT NULL,
                 PRIMARY KEY(email,folder,validity,uid));
             CREATE TABLE IF NOT EXISTS mailbox_names(
                 email TEXT PRIMARY KEY REFERENCES accounts(email) ON DELETE CASCADE, name TEXT NOT NULL);
@@ -136,6 +156,16 @@ def database():
         db.close()
 
 
+def connection_id(account):
+    with database() as db:
+        row = db.execute(
+            "SELECT secret FROM accounts WHERE email=?", (account.email,)
+        ).fetchone()
+    if not row or (account.revision is not None and row[0] != account.revision):
+        raise Problem("Подключение изменилось. Повторите поиск.")
+    return row[0]
+
+
 def profiles():
     with database() as db:
         return [
@@ -183,7 +213,7 @@ def current(email, access: Mode = "read"):
         raise Problem(
             "Подключите этот ящик на своём компьютере командой ma-ru connect."
         )
-    account = Account(*json.loads(data))
+    account = Account(*json.loads(data), revision=row["secret"])
     if (
         account.email != email
         or account.mode not in MODES

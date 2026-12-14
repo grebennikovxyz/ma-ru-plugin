@@ -83,7 +83,7 @@ def test_imap_fetch_header_literal_and_unicode_search(literal_plus):
                 )
                 assert result["messages"][0]["Subject"] == "Счёт № 12"
                 assert result["messages"][0]["ref"]["uid"] == 42
-                assert seen == ["ЯЯ".encode()]
+                assert seen == ["ЯЯ UID 1:42".encode()]
         finally:
             fixture.shutdown()
             thread.join()
