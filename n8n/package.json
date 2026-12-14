@@ -32,7 +32,8 @@
       "dist/credentials/MaRuApi.credentials.js"
     ],
     "nodes": [
-      "dist/nodes/MaRu/MaRu.node.js"
+      "dist/nodes/MaRu/MaRu.node.js",
+      "dist/nodes/MaRu/MaRuTrigger.node.js"
     ]
   },
   "devDependencies": {

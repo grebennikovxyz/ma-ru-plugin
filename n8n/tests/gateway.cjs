@@ -1,10 +1,11 @@
 const assert = require('node:assert/strict');
 const { MaRu } = require('../dist/nodes/MaRu/MaRu.node.js');
+const { MaRuTrigger } = require('../dist/nodes/MaRu/MaRuTrigger.node.js');
 const node = new MaRu();
 const url = process.argv[2];
 
-async function execute(operation, parameters, token) {
-  const context = {
+function context(operation, parameters, token) {
+  return {
     getInputData: () => [{}],
     getNode: () => ({ name: 'Mail.ru' }),
     continueOnFail: () => true,
@@ -29,7 +30,9 @@ async function execute(operation, parameters, token) {
       },
     },
   };
-  return (await node.execute.call(context))[0][0].json;
+}
+async function execute(operation, parameters, token) {
+  return (await node.execute.call(context(operation, parameters, token)))[0][0].json;
 }
 (async () => {
   const token = process.env.TEST_MA_RU_TOKEN;
@@ -43,7 +46,26 @@ async function execute(operation, parameters, token) {
   assert.match(unknown.error, /Подключите этот ящик/);
   const denied = await execute('list_accounts', {}, 'invalid');
   assert.match(denied.error, /HTTP 401/);
-  console.log('n8n node verified over HTTPS: account list, tool error, rejected credential.');
+  const source = new MaRuTrigger();
+  const poll = () => source.poll.call(context('', {
+    account: 'fixture@example.org', feed: 'orders', folder: 'INBOX', limit: 1, include_existing: true,
+  }, token));
+  const ack = async batch => (await execute('acknowledge_batch', {
+    acknowledge_batch_account: batch.account, acknowledge_batch_folder: batch.folder,
+    acknowledge_batch_feed: batch.feed, acknowledge_batch_receipt: batch.receipt,
+  }, token)).result.advanced;
+  const first = (await poll())[0][0].json;
+  assert.equal(first.messages.length, 1);
+  assert.equal(first.has_more, true);
+  assert.equal((await poll())[0][0].json.receipt, first.receipt);
+  assert.equal(await ack(first), true);
+  const second = (await poll())[0][0].json;
+  assert.notEqual(second.receipt, first.receipt);
+  assert.equal(await ack(first), false);
+  assert.equal((await poll())[0][0].json.receipt, second.receipt);
+  assert.equal(await ack(second), true);
+  assert.equal(await poll(), null);
+  console.log('Verified HTTPS account list, rejected credential, polling trigger, retries, explicit and stale acknowledgements.');
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

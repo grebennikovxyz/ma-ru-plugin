@@ -107,3 +107,77 @@ test('cleanup retains server retention unless the owner supplies days', async ()
   assert.equal(Object.hasOwn(ctx.calls[2].params.arguments, 'days'), false);
   assert.equal(ctx.calls[5].params.arguments.days, 5);
 });
+
+test('version checks preserve the setting unless explicitly changed', async () => {
+  const automatic = node.description.properties.find(p => p.name === 'check_plugin_updates_automatic');
+  const rows = [automatic.default, 'on', 'off'].map(value => ({
+    operation: 'check_plugin_updates', check_plugin_updates_refresh: true,
+    check_plugin_updates_automatic: value,
+  }));
+  const ctx = context(rows, { structuredContent: {} });
+  await node.execute.call(ctx);
+  assert.deepEqual(ctx.calls.filter(c => c.method === 'tools/call').map(c => c.params.arguments), [
+    { refresh: true }, { refresh: true, automatic: true }, { refresh: true, automatic: false },
+  ]);
+});
+
+function trigger() {
+  const entry = require('../package.json').n8n.nodes.find(p => p.endsWith('/MaRuTrigger.node.js'));
+  assert.ok(entry, 'Polling trigger must be registered in the installed package');
+  const { MaRuTrigger } = require('../' + entry);
+  const trigger = new MaRuTrigger();
+  assert.equal(trigger.description.polling, true);
+  return trigger;
+}
+
+const params = { account: 'qa@example.org', feed: 'orders', folder: 'INBOX', limit: 25, include_existing: false };
+const batch = {
+  messages: [{ ref: { account: params.account, folder: 'INBOX', validity: 2, uid: 19 } }],
+  receipt: 'batch-A', has_more: true, start_after_uid: 18, folder: 'INBOX', feed: 'orders',
+};
+function pollContext(reply, input = params) {
+  const ctx = context([], reply);
+  ctx.getNodeParameter = key => input[key];
+  return ctx;
+}
+
+test('trigger re-emits a pending batch until the workflow explicitly acknowledges it', async () => {
+  const source = trigger();
+  const ctx = pollContext({ structuredContent: batch });
+  const first = await source.poll.call(ctx);
+  const second = await source.poll.call(ctx);
+  assert.deepEqual(first, [[{ json: { ...batch, account: params.account } }]]);
+  assert.deepEqual(second, first);
+  assert.deepEqual(ctx.calls.filter(c => c.method === 'tools/call').map(c => c.params),
+    [{ name: 'poll_new', arguments: params }, { name: 'poll_new', arguments: params }]);
+  const ack = context([{ operation: 'acknowledge_batch',
+    ...Object.fromEntries(['account','folder','feed','receipt'].map(k => ['acknowledge_batch_' + k, first[0][0].json[k]])),
+  }], { structuredContent: { advanced: true } });
+  await node.execute.call(ack);
+  assert.deepEqual(ack.calls[2].params, { name: 'acknowledge_batch', arguments: {
+    account: 'qa@example.org', folder: 'INBOX', feed: 'orders', receipt: 'batch-A',
+  } });
+});
+
+test('trigger skips idle polls but emits receipts when a pending batch was emptied', async () => {
+  const source = trigger();
+  const empty = { ...batch, messages: [], receipt: null, has_more: false };
+  assert.equal(await source.poll.call(pollContext({ structuredContent: empty })), null);
+  const removed = { ...empty, receipt: 'batch-A' };
+  const result = await source.poll.call(pollContext({ content: [{ type: 'text', text: JSON.stringify(removed) }] }));
+  assert.deepEqual(result, [[{ json: { ...removed, account: params.account } }]]);
+});
+
+test('trigger fails closed on missing receipt, incorrect feed or gateway error', async () => {
+  const source = trigger();
+  for (const reply of [
+    { structuredContent: { ...batch, receipt: null } },
+    { structuredContent: { ...batch, feed: 'other' } },
+    { structuredContent: { ...batch, folder: 'other' } },
+    { isError: true, content: [{ type: 'text', text: 'Access denied' }] },
+  ]) {
+    const ctx = pollContext(reply);
+    await assert.rejects(source.poll.call(ctx));
+    assert.equal(ctx.calls.length, 3);
+  }
+});

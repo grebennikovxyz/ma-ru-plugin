@@ -4,20 +4,26 @@ import os
 import secrets
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import trustme
 import uvicorn
 
-from ma_ru import accounts, remote
+from ma_ru import accounts, remote, server as mail_server
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def check(work):
+    sys.path.insert(0, str(ROOT / "tests"))
+    from conftest import Box, Vault
+
+    os.environ["LOCALAPPDATA"] = os.environ["XDG_STATE_HOME"] = str(work)
     cert, key, ca_file = work / "cert.pem", work / "key.pem", work / "ca.pem"
     ca = trustme.CA()
     localhost = ca.issue_cert("127.0.0.1")
@@ -25,11 +31,12 @@ def check(work):
     localhost.private_key_pem.write_to_path(key)
     localhost.cert_chain_pems[0].write_to_path(cert)
     accounts.DATA = work / "profile"
-    with accounts.database() as db:
-        db.execute(
-            "INSERT INTO accounts VALUES(?,?,?)",
-            ("fixture@example.org", "read", "fixture"),
-        )
+    vault, box = Vault(), Box()
+    accounts.vault = lambda: vault
+    mail_server.mailbox = lambda account: nullcontext(box)
+    accounts.save(accounts.Account("fixture@example.org", "read", "fixture"))
+    box.add()
+    box.add()
     token = secrets.token_urlsafe(32)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
