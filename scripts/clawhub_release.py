@@ -72,6 +72,33 @@ def published(channel, archive):
     return True
 
 
+def package_state():
+    data = read_json(
+        f"{REGISTRY}/api/v1/packages/{quote(PACKAGE, safe='')}/versions/{VERSION}/publication"
+    )
+    if data.get("name") != PACKAGE or data.get("version") != VERSION:
+        raise SystemExit("Unexpected ClawHub package or version.")
+    if data.get("state") not in ("published", "pending", "absent"):
+        raise SystemExit("Check the ClawHub publication attempt before retrying.")
+    return data["state"]
+
+
+def wait_for_public(channel, archive):
+    deadline = time.monotonic() + 30 * 60
+    while True:
+        if published(channel, archive):
+            print(f"Verified public {channel} {VERSION}")
+            return
+        if channel == "package":
+            package_state()  # Stop promptly if the registry rejects the attempt.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SystemExit(
+                "Registry has not made this version public. Check moderation, then rerun the job."
+            )
+        time.sleep(min(30, remaining))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("channel", choices=("skill", "package"))
@@ -94,6 +121,11 @@ def main():
         if published(args.channel, args.archive):
             print(f"Verified public {args.channel} {VERSION}")
             return
+        if args.channel == "package" and package_state() != "absent":
+            print(
+                "ClawHub already has this version. Waiting for the verified artifact."
+            )
+            return wait_for_public(args.channel, args.archive)
 
     if args.channel == "skill":
         cmd = [
@@ -125,8 +157,6 @@ def main():
             "--source-path",
             PLUGIN.relative_to(ROOT).as_posix(),
         ]
-        if not args.dry_run:
-            cmd.extend(["--wait", "--wait-timeout", "600"])
     cmd.extend(
         [
             "--version",
@@ -152,15 +182,7 @@ def main():
     env.pop("GH_TOKEN", None)
     subprocess.run([executable, *cmd], check=True, cwd=ROOT, env=env)
     if not args.dry_run:
-        for attempt in range(21):
-            if published(args.channel, args.archive):
-                print(f"Verified public {args.channel} {VERSION}")
-                return
-            if attempt < 20:
-                time.sleep(15)
-        raise SystemExit(
-            "Registry has not made this version public. Check moderation, then rerun the job."
-        )
+        wait_for_public(args.channel, args.archive)
 
 
 if __name__ == "__main__":

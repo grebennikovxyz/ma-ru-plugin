@@ -34,6 +34,52 @@ def test_only_github_release_check_receives_the_actions_token(monkeypatch):
     assert all("Authorization" not in headers for _, headers in seen)
 
 
+def test_registry_checks_can_outlast_ten_minutes_without_reupload(
+    monkeypatch, tmp_path
+):
+    now = [0]
+    monkeypatch.setattr(release.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        release.time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay)
+    )
+    monkeypatch.setattr(release, "published", lambda *args: now[0] >= 750)
+    monkeypatch.setenv("GITHUB_REF", f"refs/tags/v{release.VERSION}")
+    monkeypatch.setattr(sys, "argv", ["clawhub_release.py", "package"])
+    monkeypatch.setattr(
+        release.subprocess, "check_output", lambda *args, **kw: "fixture"
+    )
+    monkeypatch.setattr(
+        release.subprocess, "run", lambda *args, **kw: pytest.fail("reupload")
+    )
+
+    def pending(url):
+        if url == release.LATEST_RELEASE:
+            return {"tag_name": f"v{release.VERSION}"}
+        assert url.endswith(f"/versions/{release.VERSION}/publication")
+        return {"name": release.PACKAGE, "version": release.VERSION, "state": "pending"}
+
+    monkeypatch.setattr(release, "read_json", pending)
+    release.main()
+    assert now[0] >= 750
+
+
+@pytest.mark.parametrize("state", ["failed", "unknown"])
+def test_failed_or_unrecognized_package_state_does_not_trigger_upload(
+    monkeypatch, state
+):
+    monkeypatch.setattr(
+        release,
+        "read_json",
+        lambda url: {
+            "name": release.PACKAGE,
+            "version": release.VERSION,
+            "state": state,
+        },
+    )
+    with pytest.raises(SystemExit, match="ClawHub"):
+        release.package_state()
+
+
 def test_channel_metadata_for_manual_and_creator_archives(tmp_path, monkeypatch):
     from zipfile import ZipFile
 

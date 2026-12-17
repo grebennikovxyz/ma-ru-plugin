@@ -95,7 +95,7 @@ jobs:
     name: Publish ClawHub ${{ matrix.channel }}
     needs: release
     runs-on: ubuntu-latest
-    timeout-minutes: 22
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
