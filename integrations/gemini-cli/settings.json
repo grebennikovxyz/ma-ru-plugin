@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "ma-ru": {
+      "trust": false,
+      "command": "ma-ru",
+      "args": ["serve"]
+    }
+  }
+}

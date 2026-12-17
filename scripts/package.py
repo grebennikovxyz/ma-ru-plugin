@@ -17,6 +17,7 @@ SUPPORT_FILES = (
     "LICENSE",
     "NOTICE",
     "docs/marketplaces.md",
+    "distribution/directories.md",
     "docs/ya-ma-parity-2026-12-14.md",
     "n8n/README.md",
 )
@@ -124,6 +125,15 @@ def package(runtime=None, *, creator=False):
             for f in SUPPORT_FILES:
                 archive.write(ROOT / f, f)
             if not runtime and not creator:
+                protocol_guide = "docs/mcp-2026-07-28.md"
+                archive.write(ROOT / protocol_guide, protocol_guide)
+                for example in sorted((ROOT / "integrations").rglob("*")):
+                    if (
+                        example.is_file()
+                        and not example.is_symlink()
+                        and example.suffix in {".md", ".json", ".yaml", ".yml", ".toml"}
+                    ):
+                        archive.write(example, example.relative_to(ROOT).as_posix())
                 for f in (
                     "openclaw.plugin.json",
                     "package.json",
@@ -140,6 +150,39 @@ def package(runtime=None, *, creator=False):
                     '@echo off\r\n"%~dp0runtime\\python.exe" -I -B -m ma_ru.cli connect\r\nif errorlevel 1 pause\r\n',
                 )
     print(path.name)
+
+
+def mcpb_package():
+    """Package the Node launcher and Python backend for MCPB desktop clients."""
+    DIST.mkdir(exist_ok=True)
+    path = DIST / f"ma-ru-{VERSION}.mcpb"
+    metadata = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_bytes())
+    manifest = {
+        "manifest_version": "0.3",
+        "name": "ma-ru",
+        "display_name": "Ma-Ru",
+        "version": VERSION,
+        "description": metadata["description"],
+        "author": metadata["author"],
+        "license": metadata["license"],
+        "repository": {"type": "git", "url": metadata["repository"]},
+        "server": {
+            "type": "node",
+            "entry_point": "launch.mjs",
+            "mcp_config": {
+                "command": "node",
+                "args": ["${__dirname}/launch.mjs", "serve"],
+                "env": {"GREBENNIKOV_PLUGIN_CHANNEL": "github"},
+            },
+        },
+    }
+    with ZipFile(path, "w", ZIP_DEFLATED) as archive:
+        archive.writestr("manifest.json", json.dumps(manifest, indent=2))
+        for name in ("launch.mjs", ".claude-plugin/plugin.json"):
+            archive.write(PLUGIN / name, name)
+        for name in ("LICENSE", "NOTICE", "README.md", *backend_files()):
+            archive.write(ROOT / name, name)
+    return path
 
 
 def clawhub_package():
@@ -197,11 +240,20 @@ if __name__ == "__main__":
         raise SystemExit
     package()
     clawhub_package()
+    from registry_manifest import generate
+
+    metadata = generate(mcpb_package())
+    (DIST / "server.json").write_text(
+        json.dumps(metadata, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
     if args.windows_runtime:
         package(args.windows_runtime.resolve())
     with (DIST / "SHA256SUMS.txt").open("w", encoding="utf-8", newline="\n") as sums:
         for path in sorted(DIST.iterdir()):
-            if VERSION in path.name and path.suffix in {".zip", ".whl", ".tgz"}:
+            if path.name == "server.json" or (
+                VERSION in path.name
+                and path.suffix in {".zip", ".whl", ".tgz", ".mcpb"}
+            ):
                 with path.open("rb") as f:
                     sums.write(
                         f"{hashlib.file_digest(f, 'sha256').hexdigest()}  {path.name}\n"

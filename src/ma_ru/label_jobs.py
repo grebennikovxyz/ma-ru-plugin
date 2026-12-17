@@ -1,11 +1,15 @@
 """Freeze one folder's exact search results and journal reversible label additions."""
 
+import json
+from itertools import islice
 from uuid import uuid4
 
 from filelock import FileLock
 
 from . import accounts, folders, mail
 from .accounts import Problem, database
+
+MAX_SELECTION = 5000
 
 
 def lock():
@@ -63,7 +67,10 @@ def preview(client, account, filters, folder, label):
     with database() as db:
         connection = authorize(db, account.email, folder, account.revision)
     validity = client.select_folder(folder, readonly=True)[b"UIDVALIDITY"]
-    uids = list(mail.matching_uids(client, account, folder, validity, filters))
+    matches = mail.matching_uids(client, account, folder, validity, filters)
+    uids = list(islice(matches, MAX_SELECTION + 1))
+    if len(uids) > MAX_SELECTION:
+        raise Problem("В выборке больше 5000 писем. Уточните период.")
     folders.allow(account.email, folder, client)
     examples = mail.summaries(client, account, folder, validity, uids[:5])
     folders.allow(account.email, folder, client)
@@ -75,6 +82,10 @@ def preview(client, account, filters, folder, label):
             "INSERT INTO label_jobs(id,email,connection,folder,validity,label) VALUES (?,?,?,?,?,?)",
             (job, account.email, connection, folder, validity, label),
         )
+        db.execute(
+            "INSERT INTO label_consent(job,expires) VALUES (?,unixepoch()+86400)",
+            (job,),
+        )
         db.executemany(
             "INSERT INTO label_items(job,uid) VALUES (?,?)",
             ((job, uid) for uid in uids),
@@ -85,6 +96,7 @@ def preview(client, account, filters, folder, label):
         "folder": folder,
         "account": account.email,
         "total": len(uids),
+        "expires_in_seconds": 86400,
         "examples": examples,
     }
 
@@ -138,11 +150,64 @@ def status(account, job_id, after_uid=0):
     }
 
 
-def apply(connect, account, job_id, undo):
+def confirmed(db, job_id):
+    row = db.execute(
+        "SELECT confirmed FROM label_consent WHERE job=? AND expires>unixepoch()",
+        (job_id,),
+    ).fetchone()
+    if not row:
+        raise Problem("Подборка устарела. Создайте новый просмотр.")
+    return bool(row[0])
+
+
+async def request_approval(ctx, account, job_id, undo):
+    from .bulk import LabelApproval
+
+    report = status(account, job_id)
+    if report["undo"]:
+        return None
+    if not undo:
+        with database() as db:
+            if confirmed(db, job_id):
+                return None
+    summary = {key: report[key] for key in ("account", "folder", "label", "counts")}
+    question = (
+        "Остановить разметку и отменить только подтверждённые добавления метки?"
+        if undo
+        else "Применить метку к выбранным письмам?"
+    )
+    answer = await ctx.elicit(
+        question + "\n" + json.dumps(summary, ensure_ascii=False), LabelApproval
+    )
+    if answer.action != "accept" or not answer.data or not answer.data.apply_labels:
+        raise Problem("Изменение меток отменено.")
+    return report["counts"]
+
+
+def apply(connect, account, job_id, undo, *, approval):
     with lock():
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
             job = load_job(db, account, job_id)
+            if not job["undo"]:
+                needs_approval = undo or not confirmed(db, job_id)
+                if needs_approval and approval is None:
+                    raise Problem("Нужно подтверждение владельца.")
+                if approval is not None:
+                    current = dict(
+                        db.execute(
+                            "SELECT state,COUNT(*) FROM label_items WHERE job=? GROUP BY state",
+                            (job_id,),
+                        )
+                    )
+                    if current != approval:
+                        raise Problem(
+                            "Позиция изменилась. Проверьте статус и повторите."
+                        )
+                if not undo and needs_approval:
+                    db.execute(
+                        "UPDATE label_consent SET confirmed=1 WHERE job=?", (job_id,)
+                    )
             if undo:
                 # Persist the stop first. A failed connection must never leave
                 # outstanding additions eligible for a retry.

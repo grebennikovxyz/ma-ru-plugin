@@ -17,6 +17,12 @@ jobs:
       - run: python scripts/marketplace_versions.py
       - run: python -m pip install . pytest
       - run: python -m pytest -q
+      - name: Check negotiated stdio and HTTP protocols with the MCP 2 client
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python -m venv .cache/mcp2
+          .cache/mcp2/bin/python -m pip install 'mcp==2.3.0'
+          .cache/mcp2/bin/python -I scripts/check_mcp_v2.py --server-python "$(command -v python)" --expect 2025-11-25
       - name: Exercise the phone setup form in Chromium and WebKit
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -28,9 +34,11 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         with:
           node-version: '24'
-      - name: Check the OpenClaw bundle and repeat startup without uv on PATH
+      - name: Check OpenClaw and MCPB in clean profiles and repeat offline
         if: matrix.os == 'ubuntu-latest'
         run: |
+          unzip -p dist/*.mcpb manifest.json > "$RUNNER_TEMP/manifest.json"
+          npx --yes --ignore-scripts @anthropic-ai/mcpb@2.1.2 validate "$RUNNER_TEMP/manifest.json"
           python -m pip install uv
           python scripts/check_openclaw_bundle.py
       - name: Test and pack the n8n community node
@@ -69,6 +77,8 @@ jobs:
           path: |
             dist/*.zip
             dist/*.tgz
+            dist/*.mcpb
+            dist/server.json
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: verify
@@ -88,8 +98,76 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         working-directory: release
         run: |
-          sha256sum *.zip *.tgz > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.tgz *.zip SHA256SUMS.txt
+          sha256sum *.zip *.tgz *.mcpb server.json > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.tgz *.zip *.mcpb server.json SHA256SUMS.txt
+
+  mcp-registry:
+    name: Publish and verify MCP Registry
+    if: github.repository == 'grebennikovxyz/ma-ru-plugin' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: ma-ru-mcp-registry-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify the public release and check for an existing version
+        id: registry
+        run: |
+          set -euo pipefail
+          bundle="ma-ru-${GITHUB_REF_NAME#v}.mcpb"
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          mkdir -p dist
+          for asset in "$bundle" server.json SHA256SUMS.txt; do
+            curl -fsSL --retry 3 --output "dist/$asset" "$base/$asset"
+          done
+          (cd dist && sha256sum --check --ignore-missing SHA256SUMS.txt)
+          python3 scripts/registry_manifest.py "dist/$bundle" > server.json
+          cmp server.json dist/server.json
+          state=$(python3 scripts/registry_manifest.py "dist/$bundle" --status)
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+      - name: Install cosign
+        if: steps.registry.outputs.state == 'missing'
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Verify publisher signature and publish with GitHub OIDC
+        if: steps.registry.outputs.state == 'missing'
+        env:
+          MCP_PUBLISHER_VERSION: v1.8.34
+        run: |
+          set -euo pipefail
+          archive=mcp-publisher_linux_amd64.tar.gz
+          base="https://github.com/modelcontextprotocol/registry/releases/download/$MCP_PUBLISHER_VERSION"
+          curl -fsSL --retry 3 --output "$archive" "$base/$archive"
+          curl -fsSL --retry 3 --output "$archive.sigstore.json" "$base/$archive.sigstore.json"
+          echo "30151c42b54148b753b35822aad96b3c408455adbd253a88a41acf94b00a8692  $archive" | sha256sum --check
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$MCP_PUBLISHER_VERSION" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          ./mcp-publisher validate
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish
+      - name: Verify the public version, source, URL and SHA-256
+        run: |
+          set -euo pipefail
+          for attempt in {1..12}; do
+            state=$(python3 scripts/registry_manifest.py "dist/ma-ru-${GITHUB_REF_NAME#v}.mcpb" --status)
+            if [ "$state" = published ]; then
+              echo "Verified Ma-Ru $GITHUB_REF_NAME on MCP Registry." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::MCP Registry version is not visible yet. Check the public record before retrying."
+          exit 1
 
   clawhub:
     name: Publish ClawHub ${{ matrix.channel }}

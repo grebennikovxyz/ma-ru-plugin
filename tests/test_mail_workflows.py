@@ -6,6 +6,7 @@ from email.message import EmailMessage
 from uuid import UUID
 
 import pytest
+from conftest import apply_approved_label
 from imapclient.response_types import BodyData
 
 from ma_ru import accounts, folders, mail, server
@@ -131,9 +132,9 @@ def test_bulk_lost_reply_and_undo_do_not_remove_unknown_flags(env, monkeypatch):
 
     monkeypatch.setattr(b, "add_flags", ambiguous)
     with pytest.raises(OSError):
-        server.apply_label(a.email, job)
-    assert server.apply_label(a.email, job)["counts"] == {"uncertain": 1}
-    assert server.apply_label(a.email, job, undo=True)["counts"] == {"uncertain": 1}
+        apply_approved_label(a.email, job)
+    assert apply_approved_label(a.email, job)["counts"] == {"uncertain": 1}
+    assert apply_approved_label(a.email, job, undo=True)["counts"] == {"uncertain": 1}
     assert b.flags[1] == {b"orders"}
 
 
@@ -141,10 +142,10 @@ def test_manual_label_replacement_wins_over_bulk_undo(env):
     a, b = env
     ref = mail.Ref(account=a.email, folder="INBOX", validity=b.validity, uid=b.add())
     job = UUID(server.preview_label(a.email, mail.Filter(), "orders")["job_id"])
-    server.apply_label(a.email, job)
+    apply_approved_label(a.email, job)
     server.modify_messages([ref], mail.Changes(remove_labels=["orders"]))
     server.modify_messages([ref], mail.Changes(add_labels=["orders"]))
-    server.apply_label(a.email, job, undo=True)
+    apply_approved_label(a.email, job, undo=True)
     assert b"orders" in b.flags[1]
 
 
@@ -177,18 +178,18 @@ def test_frozen_bulk_1000_resume_retry_and_undo(env, local):
     job = UUID(p["job_id"])
     box.add()
     del box.data["INBOX"][9]
-    result = server.apply_label(a.email, job)
+    result = apply_approved_label(a.email, job)
     assert result["remaining"] == 900
     for _ in range(10):
-        result = server.apply_label(a.email, job)
+        result = apply_approved_label(a.email, job)
     assert result["counts"] == {"added": 998, "existing": 1, "missing": 1}
     assert result["exceptions"][0]["uid"] == 9
     assert not box.flags.get(1001)
     for _ in range(11):
-        result = server.apply_label(a.email, job, undo=True)
+        result = apply_approved_label(a.email, job, undo=True)
     assert result["counts"]["undone"] == 998
     assert server.count_messages(a.email, mail.Filter(label="orders"))["total"] == 1
-    assert not server.apply_label(a.email, job)["remaining"]
+    assert not apply_approved_label(a.email, job)["remaining"]
     with accounts.database() as db:
         assert db.execute("SELECT COUNT(*) FROM local_tags").fetchone()[0] == int(local)
 
@@ -201,13 +202,13 @@ def test_preview_rejects_changed_access_or_folder_and_exposes_color(env):
     assert server.list_labels(a.email)["local_colors"]["Заказы"] == "#AABBCC"
     box.validity += 1
     with pytest.raises(accounts.Problem):
-        server.apply_label(a.email, job)
+        apply_approved_label(a.email, job)
     box.validity -= 1
     folders.update(a.email, "INBOX", "/", "blocked", None)
     with pytest.raises(accounts.Problem):
-        server.apply_label(a.email, job)
+        apply_approved_label(a.email, job)
     folders.update(a.email, "INBOX", "/", "inherit", "blocked")
     accounts.save(accounts.Account(a.email, "read", a.password))
     with pytest.raises(accounts.Problem):
-        server.apply_label(a.email, job)
+        apply_approved_label(a.email, job)
     assert not box.flags

@@ -40,6 +40,7 @@ def synchronize(write=False):
     ):
         update(PLUGIN / relative, manifest)
     update(ROOT / "n8n/package.json", manifest)
+    update(ROOT / "gemini-extension.json", manifest)
 
     def lock(text):
         data = json.loads(text)

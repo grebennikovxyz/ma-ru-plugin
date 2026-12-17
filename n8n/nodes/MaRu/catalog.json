@@ -770,7 +770,7 @@
     ]
   },
   "preview_label": {
-    "description": "Freeze the exact matching references and show count and examples. No flags are changed.",
+    "description": "Freeze up to 5000 matching references for 24 hours and show count and examples. No flags are changed.",
     "fields": [
       {
         "name": "account",
@@ -795,7 +795,7 @@
     ]
   },
   "apply_label": {
-    "description": "After approval apply one frozen batch of up to 100. Repeat until remaining=0. Undo stops the job and reverses only confirmed additions.",
+    "description": "After owner confirmation apply a frozen batch of up to 100. Repeat until remaining=0. Undo stops the job and reverses only confirmed additions.",
     "fields": [
       {
         "name": "account",

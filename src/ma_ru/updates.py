@@ -4,6 +4,7 @@ import re
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from datetime import UTC, datetime
 
 import httpx
@@ -13,6 +14,85 @@ from .accounts import database
 RELEASES = "https://github.com/grebennikovxyz/ma-ru-plugin/releases"
 LATEST = "https://api.github.com/repos/grebennikovxyz/ma-ru-plugin/releases/latest"
 INTERVAL = 86400
+AUTHOR_INTERVAL = 7 * INTERVAL
+BOOSTY = "https://boosty.to/grebennikov.xyz"
+AUTHOR = (
+    "Ma-Ru - плагин для работы с почтой mail.ru обновлён. Автор — Антон Гребенников."
+)
+CHANGES = {
+    "0.6.0": [
+        "Команда ma-ru client-config готовит настройки для 14 клиентов. По умолчанию доступно только чтение.",
+        "Добавлен установочный пакет MCPB и проверка совместимости с клиентами MCP 2.",
+        "При разметке одной папки Ma-Ru запрашивает подтверждение на применение и отдельно на отмену. Выборка до 5 000 писем действует сутки.",
+        "В чате можно спросить, что изменилось в установленной версии Ma-Ru.",
+    ]
+}
+
+
+def record_installation(db, current, prior_state):
+    """Remember the highest installed version, never a registry advertisement."""
+    db.execute("""CREATE TABLE IF NOT EXISTS author_reminder(
+        id INTEGER PRIMARY KEY CHECK(id=1), version TEXT NOT NULL,
+        pending INTEGER NOT NULL, shown INTEGER, enabled INTEGER NOT NULL DEFAULT 1)""")
+    if not numbers(current):
+        return
+    previous = db.execute("SELECT version FROM author_reminder").fetchone()
+    if not previous:
+        # Upgrade from pre-0.6.0 requires both the old catalogue and mailbox state.
+        legacy = (
+            prior_state
+            and db.execute(
+                "SELECT 1 FROM preferences WHERE name='first_launch'"
+            ).fetchone()
+            is not None
+        )
+        db.execute(
+            "INSERT INTO author_reminder(id,version,pending) VALUES(1,?,?)",
+            (current, int(legacy)),
+        )
+    elif numbers(current) > numbers(previous[0]):
+        db.execute("UPDATE author_reminder SET version=?,pending=enabled", (current,))
+
+
+def author_fields(*, enabled=None):
+    """Claim one pending note across local interactive clients, including after restarts."""
+    from .plugin_catalog import catalog
+
+    now = int(time.time())
+    try:
+        with closing(catalog.database()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if enabled is not None:
+                db.execute(
+                    "UPDATE author_reminder SET enabled=?,pending=CASE WHEN ? THEN pending ELSE 0 END",
+                    (enabled, enabled),
+                )
+                return {"author_reminders": enabled}
+            row = db.execute(
+                """UPDATE author_reminder SET pending=0,shown=?
+                   WHERE version=? AND enabled=1 AND pending=1 AND (shown IS NULL OR shown<=?)
+                   RETURNING version""",
+                (now, installed(), now - AUTHOR_INTERVAL),
+            ).fetchone()
+            if row:
+                return {"author_note": f"{AUTHOR} Другие плагины на Boosty — {BOOSTY}"}
+    except (OSError, sqlite3.Error):
+        if enabled is not None:
+            from .accounts import Problem
+
+            raise Problem("Не удалось сохранить настройку напоминаний.") from None
+    return {}
+
+
+def show_terminal_note():
+    import sys
+
+    if not all(
+        stream and stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)
+    ):
+        return
+    if note := author_fields().get("author_note"):
+        print(note, file=sys.stderr)
 
 
 def installed():

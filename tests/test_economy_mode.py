@@ -15,6 +15,7 @@ ALLOWED = {
     "list_labels",
     "count_messages",
     "search_message_ids",
+    "search_email_ids",
     "search_messages",
     "read_message",
     "read_messages",
@@ -52,6 +53,7 @@ def test_restricted_mcp_forbids_writes_and_does_not_learn_or_refresh_exports(env
             for name, args in [
                 ("list_accounts", {}),
                 ("search_message_ids", {"account": account.email, "filters": {}}),
+                ("search_email_ids", {"account": account.email, "filters": {}}),
                 ("search_messages", {"account": account.email, "filters": {}}),
                 ("read_message", {"ref": root}),
                 ("read_threads", {"refs": [root]}),

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ma-ru": {
+      "command": "python",
+      "args": ["-I", "-m", "ma_ru.cli", "serve"]
+    }
+  }
+}

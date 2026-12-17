@@ -4,6 +4,7 @@ import threading
 import webbrowser
 from queue import Empty, Queue
 
+from . import updates
 from .accounts import MODES, Problem, can_send
 from .transport import connect
 
@@ -80,6 +81,7 @@ def terminal(*, imap=False, local_store=False):
     label = "Пароль ящика" if custom else "Пароль приложения"
     connect(email, getpass.getpass(f"{label} (скрытый ввод): "), mode, **options)
     print("Почта подключена.")
+    updates.show_terminal_note()
 
 
 def window():
@@ -179,6 +181,13 @@ def window():
             ttk.Label(
                 box, text="Попросите агента показать последние письма из Входящих."
             ).pack(pady=8)
+            if updates.author_fields():
+                ttk.Label(box, text=updates.AUTHOR, wraplength=440).pack(pady=6)
+                ttk.Button(
+                    box,
+                    text="Другие плагины на Boosty",
+                    command=lambda: webbrowser.open(updates.BOOSTY),
+                ).pack(pady=6)
             ttk.Button(box, text="Готово", command=root.destroy).pack()
 
     draw(0)

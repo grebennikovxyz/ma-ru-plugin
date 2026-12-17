@@ -121,6 +121,13 @@ def test_rejected_form_consumes_only_declared_body():
 
 def test_phone_form_requires_pairing_and_same_origin(monkeypatch):
     writes = []
+    notes = []
+
+    def note():
+        notes.append(True)
+        return {"author_note": "pending"}
+
+    monkeypatch.setattr(web_wizard.updates, "author_fields", note)
     monkeypatch.setattr(web_wizard, "connect", lambda *args: writes.append(args))
     with HTTPServer(("127.0.0.1", 0), web_wizard.handler("test-pair")) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -166,8 +173,11 @@ def test_phone_form_requires_pairing_and_same_origin(monkeypatch):
                 )[0].status
                 == 403
             )
-            assert not writes
+            assert not writes and not notes
             response, html = call("POST", urlencode(fields), **headers)
+            assert (
+                notes == [True] and 'href="https://boosty.to/grebennikov.xyz"' in html
+            )
             assert response.status == 200 and "sample" not in html
             assert server.connected and writes == [("qa@example.org", "sample", "read")]
         finally:

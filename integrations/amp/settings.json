@@ -1,0 +1,8 @@
+{
+  "amp.mcpServers": {
+    "ma-ru": {
+      "command": "ma-ru",
+      "args": ["serve"]
+    }
+  }
+}

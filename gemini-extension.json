@@ -1,0 +1,14 @@
+{
+  "name": "ma-ru",
+  "version": "0.6.0",
+  "description": "Ma-Ru for Mail.ru and IMAP. Search, labels, drafts and owner-approved sending.",
+  "mcpServers": {
+    "ma-ru": {
+      "command": "node",
+      "args": [
+        "${extensionPath}/plugins/ma-ru/launch.mjs",
+        "serve"
+      ]
+    }
+  }
+}

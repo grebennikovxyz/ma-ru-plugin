@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 
 from pydantic import StrictBool
 
-from .updates import automatic_enabled, configure
+from .updates import automatic_enabled, configure, record_installation
 
 
 def stable(value):
@@ -66,6 +66,8 @@ class Catalog:
     def record_launch(self, prior_state):
         try:
             with closing(self.database()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                record_installation(db, self.installed(), prior_state)
                 db.execute("INSERT OR IGNORE INTO preferences VALUES ('first_launch',?)",
                            ("upgrade" if prior_state else "new",))
                 if not prior_state:

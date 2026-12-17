@@ -1,7 +1,7 @@
 import argparse
 import json
 
-from . import lazy_cli, wizard
+from . import clients, lazy_cli, wizard
 from .accounts import Problem, forget, profiles
 
 
@@ -28,8 +28,23 @@ def main():
     cli = argparse.ArgumentParser(prog="ma-ru", description="Почта Mail.ru для агентов")
     actions = cli.add_subparsers(dest="action", required=True)
     lazy_cli.register(actions)
+    clients.register(actions)
     updates = actions.add_parser("updates", help="Проверка опубликованной версии Ma-Ru")
     setting = updates.add_mutually_exclusive_group()
+    setting.add_argument(
+        "--no-author",
+        dest="author",
+        action="store_false",
+        default=None,
+        help="Отключить сообщения об авторе",
+    )
+    setting.add_argument(
+        "--author",
+        dest="author",
+        action="store_true",
+        default=None,
+        help="Включить сообщения об авторе со следующего обновления",
+    )
     for flag in ("on", "off", "check"):
         setting.add_argument(
             "--" + flag, dest="update_mode", action="store_const", const=flag
@@ -94,6 +109,9 @@ def main():
     )
     logout.add_argument("account")
     args = cli.parse_args()
+    if args.action == "client-config":
+        clients.dispatch(args)
+        return
     if args.action == "serve-read":
         from .readonly import mcp
 
@@ -110,9 +128,13 @@ def main():
             value = releases.status(
                 refresh=args.update_mode == "check",
                 automatic={"on": True, "off": False}.get(args.update_mode),
-                scheduled=args.update_mode is None,
+                scheduled=args.update_mode is None and args.author is None,
             )
+            if args.author is not None:
+                value.update(releases.author_fields(enabled=args.author))
             print(json.dumps(value, ensure_ascii=False, indent=2))
+            if args.author is None and args.update_mode in (None, "check"):
+                releases.show_terminal_note()
         elif args.action == "setup-origin":
             from .chat_setup import configure
 
@@ -149,7 +171,10 @@ def main():
 
             raise SystemExit(launch(args.prompt, args.show_model))
         elif args.action == "status":
+            from .updates import show_terminal_note
+
             print(json.dumps(profiles(), ensure_ascii=False, indent=2))
+            show_terminal_note()
         elif args.action == "check":
             from .accounts import current
             from .folders import allow

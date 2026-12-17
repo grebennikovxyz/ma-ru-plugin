@@ -1,0 +1,13 @@
+{
+  "extensions": {
+    "ma-ru": {
+      "type": "stdio",
+      "name": "ma-ru",
+      "enabled": true,
+      "cmd": "ma-ru",
+      "args": ["serve"],
+      "env_keys": [],
+      "envs": {}
+    }
+  }
+}

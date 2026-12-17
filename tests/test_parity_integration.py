@@ -5,6 +5,7 @@ import sqlite3
 from uuid import UUID
 
 import pytest
+from conftest import apply_approved_label
 from test_workflows import approve, ref
 
 from ma_ru import accounts, mail, server
@@ -72,7 +73,7 @@ def test_old_and_multi_folder_plans_cannot_cancel_each_others_labels(
 
     def apply(simple_mode, undo=False):
         if simple_mode:
-            return server.apply_label(a.email, simple, undo)
+            return apply_approved_label(a.email, simple, undo)
         return asyncio.run(server.apply_bulk_labels(a.email, multi, approve(), undo))
 
     apply(simple_first)
@@ -100,9 +101,9 @@ def test_old_preview_migration_preserves_connection_binding(env):
         db.execute(
             "UPDATE label_jobs SET connection=? WHERE id=?", ("0" * 32, str(stale))
         )
-    assert server.apply_label(a.email, ok)["counts"] == {"added": 1}
+    assert apply_approved_label(a.email, ok)["counts"] == {"added": 1}
     with pytest.raises(accounts.Problem):
-        server.apply_label(a.email, stale)
+        apply_approved_label(a.email, stale)
 
 
 def test_missing_uid_stops_bulk_before_writing(env):

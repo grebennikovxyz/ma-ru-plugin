@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "ma-ru": {
+      "command": "ma-ru",
+      "args": ["serve"],
+      "disabled": false,
+      "autoApprove": []
+    }
+  }
+}

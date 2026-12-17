@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from . import accounts, folders, label_jobs, mail
 from .accounts import Problem, current, database
 
-MAX_SELECTION = 5000
+MAX_SELECTION = label_jobs.MAX_SELECTION
 
 
 class LabelApproval(BaseModel):

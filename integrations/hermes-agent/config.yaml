@@ -1,0 +1,8 @@
+{
+  "mcp_servers": {
+    "ma-ru": {
+      "command": "ma-ru",
+      "args": ["serve"]
+    }
+  }
+}

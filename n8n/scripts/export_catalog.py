@@ -27,6 +27,8 @@ def parameter(name, schema, required):
 async def export():
     data = {}
     for tool in await mcp.list_tools():
+        if tool.name == "whats_new":
+            continue  # An explicit, interactive question only.
         schema = tool.inputSchema
         description = (tool.description or "").strip()
         paragraph = re.split(r"\n\s*\n", description, maxsplit=1)[0]

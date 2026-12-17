@@ -215,6 +215,9 @@ def database():
                 id TEXT PRIMARY KEY, email TEXT REFERENCES accounts(email) ON DELETE CASCADE,
                 connection TEXT NOT NULL, folder TEXT NOT NULL, validity INTEGER NOT NULL,
                 label TEXT NOT NULL, undo INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS label_consent(
+                job TEXT PRIMARY KEY REFERENCES label_jobs(id) ON DELETE CASCADE,
+                expires INTEGER NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS label_items(
                 job TEXT REFERENCES label_jobs(id) ON DELETE CASCADE, uid INTEGER,
                 state TEXT NOT NULL DEFAULT 'pending', local INTEGER,

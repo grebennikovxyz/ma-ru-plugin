@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "ma-ru": {
+      "type": "stdio",
+      "tools": ["*"],
+      "command": "ma-ru",
+      "args": ["serve"]
+    }
+  }
+}

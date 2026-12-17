@@ -10,7 +10,7 @@ from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import wizard
+from . import updates, wizard
 from .accounts import MODES, ImapSettings, Problem, can_send
 from .transport import connect
 
@@ -257,9 +257,16 @@ def handler(
             except Problem as exc:
                 return self.page(400, f"<p role='alert'>{escape(str(exc))}</p>" + retry)
             self.server.connected = True
+            note = ""
+            if not public_origin and deadline is None and updates.author_fields():
+                note = (
+                    f"<p>{escape(updates.AUTHOR)} "
+                    f'<a rel="noreferrer noopener" href="{updates.BOOSTY}">Другие плагины на Boosty</a></p>'
+                )
             self.page(
                 200,
-                "<p>Ящик подключён. Закройте эту вкладку и попросите агента показать входящие.</p>",
+                "<p>Ящик подключён. Закройте эту вкладку и попросите агента показать входящие.</p>"
+                + note,
             )
 
     return Setup

@@ -3,6 +3,7 @@
 from uuid import UUID
 
 import pytest
+from conftest import apply_approved_label
 
 from ma_ru import accounts, folders, label_jobs, mail, server
 
@@ -90,15 +91,15 @@ def test_older_undo_respects_later_assignment_on_one_uid(env, local, label):
     seed(box, 2)
     ref = mail.Ref(account=account.email, folder="INBOX", validity=box.validity, uid=1)
     older = freeze(account, label)
-    server.apply_label(account.email, older)
+    apply_approved_label(account.email, older)
     server.modify_messages([ref], mail.Changes(remove_labels=[label]))
     later = freeze(account, label)
-    server.apply_label(account.email, later)
-    result = server.apply_label(account.email, older, undo=True)
+    apply_approved_label(account.email, later)
+    result = apply_approved_label(account.email, older, undo=True)
     assert result["counts"] == {"changed": 1, "undone": 1}
     refs = server.search_email_ids(account.email, mail.Filter(label=label))["refs"]
     assert [r["uid"] for r in refs] == [1]
-    server.apply_label(account.email, later, undo=True)
+    apply_approved_label(account.email, later, undo=True)
     assert server.count_messages(account.email, mail.Filter(label=label))["total"] == 0
 
 
@@ -107,11 +108,11 @@ def test_new_bulk_assignment_after_external_removal_wins(env, label):
     account, box = env
     seed(box, 1)
     first = freeze(account, label)
-    server.apply_label(account.email, first)
+    apply_approved_label(account.email, first)
     box.flags[1].clear()
     second = freeze(account, label)
-    server.apply_label(account.email, second)
-    server.apply_label(account.email, first, undo=True)
+    apply_approved_label(account.email, second)
+    apply_approved_label(account.email, first, undo=True)
     assert server.count_messages(account.email, mail.Filter(label=label))["total"] == 1
 
 
@@ -120,7 +121,7 @@ def test_undo_stops_pending_before_network(env, monkeypatch, offline_at):
     account, box = env
     seed(box, 101)
     job = freeze(account)
-    assert server.apply_label(account.email, job)["remaining"] == 1
+    assert apply_approved_label(account.email, job)["remaining"] == 1
 
     def offline(*args):
         raise OSError("offline")
@@ -131,11 +132,11 @@ def test_undo_stops_pending_before_network(env, monkeypatch, offline_at):
         else:
             patch.setattr(box, "get_flags", offline)
         with pytest.raises(OSError):
-            server.apply_label(account.email, job, undo=True)
-    stopped = server.apply_label(account.email, job)
+            apply_approved_label(account.email, job, undo=True)
+    stopped = apply_approved_label(account.email, job)
     assert stopped["undo"] and stopped["counts"] == {"added": 100, "cancelled": 1}
     assert 101 not in box.flags
-    assert server.apply_label(account.email, job, undo=True)["remaining"] == 0
+    assert apply_approved_label(account.email, job, undo=True)["remaining"] == 0
     assert not any(box.flags.values())
 
 
@@ -144,9 +145,9 @@ def test_local_undo_removes_scoped_tag_even_if_temporarily_deleted(env):
     box.permanent = (rb"\Seen",)
     seed(box, 1)
     job = freeze(account)
-    server.apply_label(account.email, job)
+    apply_approved_label(account.email, job)
     box.flags[1] = {rb"\Deleted"}
-    result = server.apply_label(account.email, job, undo=True)
+    result = apply_approved_label(account.email, job, undo=True)
     assert result["counts"] == {"undone": 1}
     box.flags[1].clear()
     assert (
@@ -159,15 +160,15 @@ def test_report_pages_do_not_advance_job_or_disclose_blocked_folder(env):
     seed(box, 251)
     job = freeze(account)
     box.data["INBOX"].clear()
-    server.apply_label(account.email, job)
-    first = server.apply_label(account.email, job)
+    apply_approved_label(account.email, job)
+    first = apply_approved_label(account.email, job)
     assert first["remaining"] == 51
     assert first.get("next_after_uid") == 100
     second = label_jobs.status(account, str(job), first["next_after_uid"])
     assert second["remaining"] == 51
     assert second["next_after_uid"] is None
     assert [item["uid"] for item in second["exceptions"]] == list(range(101, 201))
-    server.apply_label(account.email, job)
+    apply_approved_label(account.email, job)
     page = label_jobs.status(account, str(job), 200)
     assert page["counts"] == {"missing": 251}
     assert [item["uid"] for item in page["exceptions"]] == list(range(201, 252))
@@ -190,7 +191,7 @@ def test_bulk_report_rechecks_access_after_confirmation(env, monkeypatch):
 
     monkeypatch.setattr(box, "get_flags", revoke)
     with pytest.raises(accounts.Problem):
-        server.apply_label(account.email, job)
+        apply_approved_label(account.email, job)
     assert box.flags[1] == {b"orders"}
 
 
@@ -202,7 +203,7 @@ def test_unsent_manual_removal_does_not_disown_a_batch(env, monkeypatch, local):
     seed(box, 1)
     ref = mail.Ref(account=account.email, folder="INBOX", validity=box.validity, uid=1)
     job = freeze(account)
-    server.apply_label(account.email, job)
+    apply_approved_label(account.email, job)
 
     def interrupted(*args, **kwargs):
         raise OSError("interrupted before removing orders")
@@ -213,7 +214,7 @@ def test_unsent_manual_removal_does_not_disown_a_batch(env, monkeypatch, local):
             server.modify_messages(
                 [ref], mail.Changes(read=True, remove_labels=["orders"])
             )
-    assert server.apply_label(account.email, job, undo=True)["counts"] == {"undone": 1}
+    assert apply_approved_label(account.email, job, undo=True)["counts"] == {"undone": 1}
     assert (
         server.count_messages(account.email, mail.Filter(label="orders"))["total"] == 0
     )

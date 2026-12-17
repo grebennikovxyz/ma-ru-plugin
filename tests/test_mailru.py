@@ -46,7 +46,12 @@ def test_terminal_guides_to_mail_and_hides_password(monkeypatch):
     ]
 
 
-def test_http_requires_bearer_and_checks_origin():
+def test_http_requires_bearer_and_checks_origin(monkeypatch):
+    from ma_ru import updates
+
+    monkeypatch.setattr(
+        updates, "author_fields", lambda: pytest.fail("HTTP claimed a private note")
+    )
     origin = "https://mail-agent.example.org"
     token = secrets.token_urlsafe(32)
     with pytest.raises(accounts.Problem):
@@ -84,6 +89,14 @@ def test_http_requires_bearer_and_checks_origin():
         assert (
             not result["isError"]
             and json.loads(result["content"][0]["text"])["accounts"] == []
+        )
+        request["params"] = {
+            "name": "whats_new",
+            "arguments": {"direct_question": True},
+        }
+        news = client.post("/mcp", headers=headers, json=request).json()["result"]
+        assert not news["isError"] and "author_note" not in json.loads(
+            news["content"][0]["text"]
         )
 
 

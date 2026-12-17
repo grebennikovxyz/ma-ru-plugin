@@ -13,6 +13,12 @@ from ma_ru import accounts, delivery, mail, server
 EMAIL = "qa@example.org"
 
 
+def apply_approved_label(account, job, undo=False):
+    accepted = SimpleNamespace(action="accept", data=SimpleNamespace(apply_labels=True))
+    ctx = SimpleNamespace(elicit=AsyncMock(return_value=accepted))
+    return asyncio.run(server.apply_label(account, job, ctx, undo))
+
+
 @pytest.fixture(autouse=True)
 def local_database(tmp_path, monkeypatch):
     monkeypatch.setattr(accounts, "DATA", tmp_path)
