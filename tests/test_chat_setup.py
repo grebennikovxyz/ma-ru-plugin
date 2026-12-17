@@ -195,6 +195,19 @@ def test_disconnect_invalidates_other_open_pairings(env, monkeypatch):
         pairing.finish(code)
 
 
+def test_imap_ticket_cannot_be_redeemed_as_native_mailru(monkeypatch):
+    email = "qa@example.org"
+    link = chat_setup.begin(email, False, imap=True)["url"]
+    data = json.loads(decode(urlsplit(link).fragment.removeprefix("imap.")))
+    key = serialization.load_der_public_key(decode(data["key"]))
+    code = seal(data, key)
+    monkeypatch.setattr(
+        pairing, "verify", lambda *a, **kw: pytest.fail("provider switched")
+    )
+    with pytest.raises(accounts.Problem):
+        pairing.finish(code)
+
+
 def test_encrypted_pairing_binding_expiry_and_replay(tmp_path, monkeypatch):
     monkeypatch.setattr(accounts, "DATA", tmp_path)
     calls = []
@@ -270,13 +283,23 @@ def test_private_setup_normalizes_browser_origin_and_prefers_explicit_local(
     monkeypatch.setattr(chat_setup.subprocess, "Popen", launch)
     chat_setup.configure("https://MailBox.EXAMPLE.org:443/")
     email = "qa@example.org"
-    for same_device, origin in ((False, "https://mailbox.example.org"), (True, "")):
-        setup = chat_setup.begin(email, same_device)
+    for same_device, origin, imap in (
+        (False, "https://mailbox.example.org", False),
+        (True, "", False),
+        (False, "https://mailbox.example.org", True),
+        (True, "", True),
+    ):
+        setup = chat_setup.begin(email, same_device, imap=imap)
         assert setup["url"] == (origin or "http://127.0.0.1:8766") + "/ma-ru/connect/"
         assert setup["account"] == email and setup["expires_in_seconds"] == 600
         args, stdin = requests[-1]
         assert args == [sys.executable, "-I", "-m", "ma_ru.chat_setup"]
-        assert json.loads(stdin.getvalue()) == [setup["pairing_code"], email, origin]
+        assert json.loads(stdin.getvalue()) == [
+            setup["pairing_code"],
+            email,
+            origin,
+            imap,
+        ]
 
 
 def test_personal_setup_refuses_forged_ticket_and_redacts_storage_error(monkeypatch):

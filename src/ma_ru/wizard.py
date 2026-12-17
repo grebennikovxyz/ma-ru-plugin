@@ -28,10 +28,30 @@ MODENAMES = (
 )
 
 
-def terminal(*, local_store=False):
+def _endpoint(protocol, tls_port, starttls_port):
+    host = input(f"Сервер {protocol}: ").strip()
+    security = input("Защита [TLS] или STARTTLS: ").strip().lower() or "tls"
+    default = starttls_port if security == "starttls" else tls_port
+    port = input(f"Порт [{default}]: ").strip() or default
+    return {"host": host, "security": security, "port": port}
+
+
+def terminal(*, imap=False, local_store=False):
     if not sys.stdin.isatty():
         raise Problem("Откройте ma-ru connect --terminal в интерактивном терминале.")
-    for n, (title, hint, url) in enumerate(STEPS, 1):
+    custom = False
+    if imap:
+        answer = (
+            input(
+                "Использовать настройки Mail.ru (imap.mail.ru:993, smtp.mail.ru:465, TLS)? [Да/нет] "
+            )
+            .strip()
+            .lower()
+        )
+        custom = answer in ("нет", "н", "no", "n")
+        if not custom and answer not in ("", "да", "д", "yes", "y"):
+            raise Problem("Введите «да» для Mail.ru или «нет» для другого сервера.")
+    for n, (title, hint, url) in enumerate(() if imap else STEPS, 1):
         print(f"\n{n}. {title}\n{hint}\n{url}")
         if (
             input("Enter — открыть ссылку, минус — пропустить открытие: ").strip()
@@ -45,12 +65,19 @@ def terminal(*, local_store=False):
     choice = input("Режим доступа [1]: ").strip() or "1"
     if choice not in ("1", "2", "3"):
         raise Problem("Выберите 1, 2 или 3.")
-    connect(
-        email,
-        getpass.getpass("Пароль приложения (скрытый ввод): "),
-        MODES[int(choice) - 1],
-        **({"local_store": True} if local_store else {}),
-    )
+    mode = MODES[int(choice) - 1]
+    options = {"local_store": True} if local_store else {}
+    if custom:
+        settings = _endpoint("IMAP", 993, 143)
+        settings["login"] = input("Логин [адрес ящика]: ")
+        if mode == "send":
+            print("Для SMTP будут использованы те же логин и пароль.")
+            settings.update(
+                {"smtp_" + k: v for k, v in _endpoint("SMTP", 465, 587).items()}
+            )
+        options["settings"] = settings
+    label = "Пароль ящика" if custom else "Пароль приложения"
+    connect(email, getpass.getpass(f"{label} (скрытый ввод): "), mode, **options)
     print("Почта подключена.")
 
 

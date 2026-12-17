@@ -35,10 +35,13 @@ def main():
             "--" + flag, dest="update_mode", action="store_const", const=flag
         )
     setup = actions.add_parser("connect", help="Мастер подключения")
+    setup.add_argument(
+        "--imap", action="store_true", help="IMAP и SMTP своего почтового сервера"
+    )
     interface = setup.add_mutually_exclusive_group()
     interface.add_argument("--terminal", action="store_true", help="Текстовый мастер")
     interface.add_argument(
-        "--catalog", action="store_true", help="Персональная форма каталога с кодом GP1"
+        "--catalog", action="store_true", help="Персональная форма с кодом GP1 или MI1"
     )
     interface.add_argument(
         "--web",
@@ -46,10 +49,12 @@ def main():
         help="Форма в браузере для компьютера или SSH-туннеля",
     )
     setup.add_argument(
-        "--port", type=int, default=8766, help="Локальный порт веб-мастера"
+        "--port", type=int, help="Локальный порт веб-мастера (по умолчанию 8766)"
     )
     interface.add_argument(
-        "--local", action="store_true", help="Локальный мастер (по умолчанию)"
+        "--local",
+        action="store_true",
+        help="Локальный мастер (по умолчанию для Mail.ru)",
     )
     setup.add_argument(
         "--local-store",
@@ -166,7 +171,17 @@ def main():
                     )
                 )
         elif args.action == "disconnect":
+            custom = any(
+                item["email"] == args.account.strip().lower()
+                and item.get("provider") == "imap"
+                for item in profiles()
+            )
             forget(args.account)
+            if custom:
+                print(
+                    "Локальный доступ отключён. Пароль на почтовом сервере не менялся."
+                )
+                return
             print(
                 "Локальный доступ отключён. Для отзыва пароля удалите его на",
                 wizard.PASSWORDS,
@@ -178,15 +193,33 @@ def main():
                 raise Problem(
                     "Для --local-store нужен --terminal на личном сервере Linux."
                 )
-            wizard.terminal(local_store=True)
-        elif args.web:
+            wizard.terminal(local_store=True, imap=args.imap)
+        elif args.web or (
+            args.imap and not args.terminal and (args.local or args.port is not None)
+        ):
             from .web_wizard import serve
 
-            if not 1 <= args.port <= 65535:
+            port = args.port if args.port is not None else 8766
+            if not 1 <= port <= 65535:
                 raise Problem("Укажите порт от 1 до 65535.")
-            serve(args.port)
+            serve(port, imap=args.imap)
+        elif args.terminal and args.imap:
+            wizard.terminal(imap=True)
         elif args.terminal:
             wizard.terminal()
+        elif args.imap:
+            import getpass
+            import webbrowser
+
+            from . import pairing
+
+            link = pairing.challenge("", imap=True)
+            print("Персональная ссылка:", link["url"])
+            webbrowser.open(link["url"])
+            result = pairing.finish(getpass.getpass("Код MI1 из формы: ").strip())
+            print(result["account"])
+            if "warning" in result:
+                print(result["warning"])
         elif args.catalog:
             from .connect_browser import session
 
