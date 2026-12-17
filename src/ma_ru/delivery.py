@@ -333,7 +333,7 @@ def stop(email, job, *, edit_patch=None):
     return {"job_id": job, "state": state}
 
 
-def forget_stopped_copy(email, job):
+def forget_stopped_copy(email, job, *, direct_only=False):
     """Erase the local MIME payload while retaining its cancellation receipt."""
     with worker_lock(str(job), prefix="edit") as owner:
         if not owner:
@@ -342,8 +342,8 @@ def forget_stopped_copy(email, job):
             db.execute("BEGIN IMMEDIATE")
             if not db.execute(
                 """UPDATE delivery_jobs SET mime=NULL
-                   WHERE email=? AND id=? AND state='stopped'""",
-                (email, str(job)),
+                   WHERE email=? AND id=? AND state='stopped' AND (NOT ? OR draft_ref IS NULL)""",
+                (email, str(job), direct_only),
             ).rowcount:
                 raise Problem(
                     "Можно удалить только копию остановленной отправки этого ящика."
@@ -374,6 +374,11 @@ def edit(account, job, patch):
     if status["state"] not in ("stopped", "edited", "saving_draft", "failed"):
         raise Problem(
             f"Отменить уже нельзя. Проверьте отправку {job} ({status['state']})."
+        )
+    if current(account).mode == "read_send":
+        raise Problem(
+            "Отправка остановлена. В этом режиме нельзя сохранять черновики. "
+            "Покажите правки в чате и запросите новое поручение на отправку."
         )
     acc = current(account, "organize")
     with worker_lock(job, prefix="edit") as owner:
@@ -610,7 +615,7 @@ def dispatch(row, last_tick, awake_tick=None):
             db.execute("BEGIN")
             snapshot = permissions(db)
             bound = collector_replies.check(db, row["email"], msg, sources, draft)
-        acc = current(row["email"], "send")
+        acc = current(row["email"], "send" if draft else "read_send")
         allowed(sources)
         if bound:
             hub = current(bound.account)

@@ -4,7 +4,7 @@ import threading
 import webbrowser
 from queue import Empty, Queue
 
-from .accounts import MODES, Problem
+from .accounts import MODES, Problem, can_send
 from .transport import connect
 
 SETTINGS = "https://id.mail.ru/contacts"
@@ -24,7 +24,8 @@ STEPS = (
 MODENAMES = (
     "Только чтение",
     "Чтение, метки, папки и черновики",
-    "Также разрешить отправку писем",
+    "Управление почтой, черновики и отправка",
+    "Чтение и отправка без управления почтой и черновиками",
 )
 
 
@@ -63,14 +64,14 @@ def terminal(*, imap=False, local_store=False):
     for n, name in enumerate(MODENAMES, 1):
         print(n, name)
     choice = input("Режим доступа [1]: ").strip() or "1"
-    if choice not in ("1", "2", "3"):
-        raise Problem("Выберите 1, 2 или 3.")
+    if choice not in ("1", "2", "3", "4"):
+        raise Problem("Выберите 1, 2, 3 или 4.")
     mode = MODES[int(choice) - 1]
     options = {"local_store": True} if local_store else {}
     if custom:
         settings = _endpoint("IMAP", 993, 143)
         settings["login"] = input("Логин [адрес ящика]: ")
-        if mode == "send":
+        if can_send(mode):
             print("Для SMTP будут использованы те же логин и пароль.")
             settings.update(
                 {"smtp_" + k: v for k, v in _endpoint("SMTP", 465, 587).items()}

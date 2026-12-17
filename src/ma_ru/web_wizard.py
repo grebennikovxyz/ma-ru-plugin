@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import wizard
-from .accounts import MODES, ImapSettings, Problem
+from .accounts import MODES, ImapSettings, Problem, can_send
 from .transport import connect
 
 STYLE = """
@@ -56,7 +56,7 @@ IMAP_SCRIPT = """
 const get = id => document.getElementById(id);
 const preset = get("preset");
 function updateMode() {
-  const send = get("mode").value === "send";
+  const send = ["send", "read_send"].includes(get("mode").value);
   get("outgoing").hidden = !send;
   get("outgoing").disabled = preset.checked || !send;
 }
@@ -217,7 +217,7 @@ def handler(
                 if custom:
                     settings_fields = set(ImapSettings.__annotations__)
                     # Older forms also submit the SMTP fields in read-only mode.
-                    if fields.get("mode") != ["send"] and not any(
+                    if not can_send(fields.get("mode", [""])[0]) and not any(
                         k.startswith("smtp_") for k in fields
                     ):
                         settings_fields = {

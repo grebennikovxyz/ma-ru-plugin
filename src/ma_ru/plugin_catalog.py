@@ -4,8 +4,6 @@ import os
 import re
 import secrets
 import sqlite3
-import threading
-import time
 from contextlib import closing
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, distribution, version
@@ -70,6 +68,10 @@ class Catalog:
             with closing(self.database()) as db, db:
                 db.execute("INSERT OR IGNORE INTO preferences VALUES ('first_launch',?)",
                            ("upgrade" if prior_state else "new",))
+                if not prior_state:
+                    detected = self.source(dict(db.execute("SELECT name,value FROM preferences")))
+                    if detected != "unknown":
+                        db.execute("INSERT OR IGNORE INTO preferences VALUES ('install_channel',?)", (detected,))
         except (OSError, sqlite3.Error, RuntimeError):
             pass
 
@@ -114,26 +116,24 @@ class Catalog:
             return source
         try:
             record = distribution(self.distribution).read_text("direct_url.json")
-            if record and json.loads(record).get("url","").startswith(f"https://github.com/grebennikovxyz/{self.repo}/releases/download/"):
+            url = json.loads(record).get("url", "") if record else ""
+            repo = f"https://github.com/grebennikovxyz/{self.repo}"
+            if url in (repo, repo + ".git") or url.startswith(repo + "/releases/download/"):
                 return "github"
         except (PackageNotFoundError, ValueError, OSError):
             pass
         return "unknown"
 
-    def refresh(self, force, observed_github=None):
-        if not force and not automatic_enabled():
-            return
-        now = int(time.time())
-        with closing(self.database()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            prefs = dict(db.execute("SELECT name,value FROM preferences"))
-            if not force and now - int(prefs.get("attempt", "0")) < 86400:
-                return
-            db.execute("INSERT OR REPLACE INTO preferences VALUES ('attempt',?)", (str(now),))
+    def refresh(self, force):
+        from .updates import check
+
+        check(force=force, all_channels=True)
+
+    def refresh_channels(self, now, observed_github):
         for channel, endpoint, _ in self.sources():
             try:
                 verified = now
-                if channel == "github" and observed_github is not None:
+                if channel == "github":
                     if not stable(observed_github):
                         raise ValueError("GitHub release check failed")
                     latest = observed_github
@@ -148,16 +148,6 @@ class Catalog:
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 with closing(self.database()) as db, db:
                     db.execute("INSERT INTO releases VALUES (?,NULL,NULL,1) ON CONFLICT(channel) DO UPDATE SET failed=1", (channel,))
-
-    def background(self):
-        def run():
-            while True:
-                try:
-                    self.refresh(False)
-                except (OSError, sqlite3.Error):
-                    pass
-                time.sleep(86400)
-        threading.Thread(target=run, name="catalog-releases", daemon=True).start()
 
     def check_plugin_updates(self, refresh: bool = True, channel: str = "", automatic: bool | None = None) -> dict:
         """Check published versions. Set channel to the actual installation source, or leave it unknown."""
@@ -231,6 +221,8 @@ class Catalog:
                 return {"status": "already_reported"}
             if prefs.get("first_launch") != "new":
                 return {"status":"existing_or_unknown_install"}
+            if channel == "unknown":
+                channel = prefs.get("install_channel") or self.source(prefs)
             channel = {
                 "github-marketplace": "github",
                 "clawhub-plugins": "clawhub",

@@ -15,8 +15,19 @@ from platformdirs import user_data_path
 
 DATA = user_data_path("MaRuMailPlugin", "Grebennikov")
 SERVICE = "org.grebennikov.ma-ru"
-Mode = Literal["read", "organize", "send"]
-MODES = ("read", "organize", "send")
+Mode = Literal["read", "organize", "send", "read_send"]
+# Existing numeric wizard choices and stored grants must keep their meanings.
+ACCESS = {
+    "read": {"read"},
+    "organize": {"read", "organize"},
+    "send": {"read", "organize", "send", "read_send"},
+    "read_send": {"read", "read_send"},
+}
+MODES = tuple(ACCESS)
+
+
+def can_send(mode):
+    return "read_send" in ACCESS.get(mode, ())
 
 
 class Problem(ValueError):
@@ -85,7 +96,7 @@ class ImapSettings:
             raise Problem("Проверьте логин почтового сервера.")
         security = settings.get("security", "tls")
         smtp = {}
-        if mode == "send":
+        if can_send(mode):
             if not settings.get("smtp_host"):
                 raise Problem("Для отправки укажите сервер SMTP.")
             secure = settings.get("smtp_security", "tls")
@@ -464,11 +475,7 @@ def current(email, access: Mode = "read"):
     if (settings.identity() if settings else None) != row["identity"]:
         raise Problem("Не удалось проверить настройки ящика. Повторите подключение.")
     account = Account(saved_email, mode, password, revision_of(key), settings)
-    if (
-        account.email != email
-        or account.mode not in MODES
-        or MODES.index(account.mode) < MODES.index(access)
-    ):
+    if account.email != email or access not in ACCESS.get(account.mode, ()):
         raise Problem(
             "Этот режим доступа не разрешает операцию. Режим выбирает владелец в мастере."
         )

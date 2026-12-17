@@ -1,4 +1,5 @@
 import concurrent.futures
+import io
 import json
 import sys
 from contextlib import closing
@@ -8,6 +9,59 @@ import pytest
 
 from ma_ru import accounts, cli, plugin_catalog, server, updates
 from ma_ru.plugin_catalog import catalog
+
+
+def test_daily_refresh_uses_one_shared_clock_for_all_sources(monkeypatch):
+    now = [1_800_000_000]
+    calls = []
+    monkeypatch.setattr(updates.time, "time", lambda: now[0])
+    monkeypatch.setattr(catalog, "installed", lambda: "0.4.1")
+    monkeypatch.setattr(
+        catalog,
+        "sources",
+        lambda: iter(
+            [
+                ("github", "https://example.org/release", "https://example.org/"),
+                (
+                    "github-marketplace",
+                    "https://example.org/manifest",
+                    "https://example.org/",
+                ),
+            ]
+        ),
+    )
+
+    def manifest(*args, **kwargs):
+        calls.append("manifest")
+        return io.BytesIO(b'{"version":"0.5.0"}')
+
+    def release():
+        calls.append("github")
+        # A second MCP host starts while the GitHub request is still pending.
+        updates.status(scheduled=True, all_channels=True)
+        now[0] += 2
+        return "0.5.0"
+
+    monkeypatch.setattr(plugin_catalog, "urlopen", manifest)
+    monkeypatch.setattr(updates, "fetch", release)
+    status = updates.status(scheduled=True, all_channels=True, channel="github")
+    assert status["latest"] == "0.5.0" and status["available"]
+    assert calls == ["github", "manifest"]
+    assert server.list_accounts()["plugin_update"]["version"] == "0.5.0"
+    assert "plugin_update" not in server.list_accounts()
+    now[0] = 1_800_000_000 + 86_399
+    updates.status(scheduled=True, all_channels=True)
+    assert calls == ["github", "manifest"]
+    now[0] += 1
+    updates.status(scheduled=True, all_channels=True)
+    assert calls == ["github", "manifest"] * 2
+    updates.configure(False)
+    now[0] += 86_400
+    updates.status(scheduled=True, all_channels=True)
+    assert calls == ["github", "manifest"] * 2
+    assert server.version_status(refresh=True)["latest"] == "0.5.0"
+    assert calls == ["github", "manifest"] * 3
+    assert not updates.automatic_enabled()
 
 
 @pytest.fixture(autouse=True)

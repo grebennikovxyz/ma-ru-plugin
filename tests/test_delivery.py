@@ -34,6 +34,38 @@ def record(job):
         return db.execute("SELECT * FROM delivery_jobs WHERE id=?", (job,)).fetchone()
 
 
+def test_read_send_submits_direct_mail_without_organize_or_draft_access(
+    env, monkeypatch
+):
+    acc, box = env
+    accounts.save(accounts.Account(acc.email, "read_send", "fixture"))
+    assert accounts.current(acc.email).mode == "read_send"
+    assert server.list_sending_addresses()[0]["can_send"]
+    with pytest.raises(accounts.Problem):
+        accounts.current(acc.email, "organize")
+    letter = outbox.Letter(to=["ivan@example.org"], subject="Проба", text="Тест")
+    with pytest.raises(accounts.Problem):
+        server.create_draft(acc.email, letter)
+    ref = mail.Ref(account=acc.email, folder="Drafts", uid=1, validity=box.validity)
+    with pytest.raises(accounts.Problem, match="режим доступа"):
+        asyncio.run(server.send_draft(ref, consent()))
+    smtp = MagicMock()
+    monkeypatch.setattr(outbox, "outgoing", lambda _: nullcontext(smtp))
+    queued = enqueue(acc)
+    job = queued["job_id"]
+    row = record(job)
+    monkeypatch.setattr(delivery.time, "time", lambda: row["due"] + 1)
+    delivery.dispatch(row, row["due"])
+    smtp.send_message.assert_called_once()
+    assert not box.data["Drafts"]
+    other = enqueue(acc)["job_id"]
+    with pytest.raises(accounts.Problem, match="Отправка остановлена"):
+        server.edit_queued_email(acc.email, other, text="Исправление")
+    assert record(other)["state"] == "stopped"
+    assert server.forget_stopped_copy(acc.email, other)["copy_removed"]
+    assert record(other)["mime"] is None
+
+
 def test_cancel_at_29_edit_wait_and_fresh_send(env, monkeypatch):
     acc, box = env
     now = [1_800_000_000]

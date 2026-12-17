@@ -157,6 +157,21 @@ def test_gp1_retry_connects_once_when_provider_recovers(monkeypatch):
     assert finish(code)["status"] == "connected"
 
 
+def test_consent_uses_the_original_install_source_across_clients(monkeypatch):
+    sent = []
+    def report(req, timeout):
+        sent.append(json.loads(req.data))
+        return io.BytesIO(b'{"accepted":true}')
+    monkeypatch.setattr(plugin_catalog, "urlopen", report)
+    monkeypatch.setenv("GREBENNIKOV_PLUGIN_CHANNEL", "clawhub-plugins")
+    catalog.record_launch(False)
+    monkeypatch.setenv("GREBENNIKOV_PLUGIN_CHANNEL", "github-marketplace")
+    catalog.record_launch(True)
+    assert not sent
+    assert catalog.confirm_installation(True, "a" * 32)["status"] == "reported"
+    assert sent[0]["channel"] == "clawhub"
+
+
 def test_only_affirmative_boolean_allows_install_report():
     catalog.record_launch(False)
     with pytest.raises(ValueError):

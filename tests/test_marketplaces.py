@@ -16,6 +16,21 @@ def test_checkout_matches_marketplaces():
     marketplace_versions.synchronize()
 
 
+def test_channel_metadata_for_manual_and_creator_archives(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+
+    import package
+
+    monkeypatch.setattr(package, "DIST", tmp_path)
+    for creator, channel in ((True, "plugin-creator"), (False, "github")):
+        package.package(creator=creator)
+        suffix = "-creator" if creator else ""
+        with ZipFile(tmp_path / f"ma-ru-{package.VERSION}{suffix}.zip") as archive:
+            for name in (".mcp.json", "mcp.json"):
+                entry = json.loads(archive.read(name))["mcpServers"]["ma-ru"]
+                assert entry["env"]["GREBENNIKOV_PLUGIN_CHANNEL"] == channel
+
+
 def test_clawhub_bootstraps_the_bundled_server_without_a_global_cli(
     tmp_path, monkeypatch
 ):
@@ -27,6 +42,7 @@ def test_clawhub_bootstraps_the_bundled_server_without_a_global_cli(
             "ma-ru"
         ]
         assert entry["command"] == "node"
+        assert entry["env"]["GREBENNIKOV_PLUGIN_CHANNEL"] == "clawhub-plugins"
         assert entry["args"] == ["${CLAUDE_PLUGIN_ROOT}/launch.mjs", "serve"]
         assert bundle.extractfile("package/launch.mjs").read()
         for source in (package.ROOT / "src/ma_ru").glob("*.py"):

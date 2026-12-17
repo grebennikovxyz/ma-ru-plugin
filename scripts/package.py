@@ -67,9 +67,11 @@ def runtime_files(archive, runtime, packages):
             archive.write(path, "runtime/Lib/site-packages/" + rel.as_posix())
 
 
-def package(runtime=None):
+def package(runtime=None, *, creator=False):
     DIST.mkdir(exist_ok=True)
     name = f"ma-ru-{VERSION}" + ("-windows-x64" if runtime else "")
+    if creator:
+        name += "-creator"
     path = DIST / (name + ".zip")
     with tempfile.TemporaryDirectory() as tmp:
         packages = Path(tmp) / "packages"
@@ -99,9 +101,14 @@ def package(runtime=None):
         with ZipFile(path, "w", ZIP_DEFLATED) as archive:
             for f in FILES:
                 content = (PLUGIN / f).read_bytes()
-                if runtime and f in {"mcp.json", ".mcp.json"}:
+                if f in {"mcp.json", ".mcp.json"}:
                     config = json.loads(content)
                     for server in config["mcpServers"].values():
+                        server["env"]["GREBENNIKOV_PLUGIN_CHANNEL"] = (
+                            "plugin-creator" if creator else "github"
+                        )
+                        if not runtime:
+                            continue
                         server["command"] = "./runtime/python.exe"
                         server["args"] = [
                             "-I",
@@ -116,7 +123,7 @@ def package(runtime=None):
             archive.writestr("README.md", readme)
             for f in SUPPORT_FILES:
                 archive.write(ROOT / f, f)
-            if not runtime:
+            if not runtime and not creator:
                 for f in (
                     "openclaw.plugin.json",
                     "package.json",
@@ -156,7 +163,9 @@ def clawhub_package():
             "mcpServers"
         ]
         config["ma-ru"].update(
-            type="stdio", args=["${CLAUDE_PLUGIN_ROOT}/launch.mjs", "serve"]
+            type="stdio",
+            args=["${CLAUDE_PLUGIN_ROOT}/launch.mjs", "serve"],
+            env={"GREBENNIKOV_PLUGIN_CHANNEL": "clawhub-plugins"},
         )
         metadata = json.dumps({"mcpServers": config}, indent=2).encode()
         entry = tarfile.TarInfo("package/.mcp.json")
@@ -177,7 +186,15 @@ def clawhub_package():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--windows-runtime", type=Path)
+    parser.add_argument(
+        "--creator",
+        action="store_true",
+        help="Build the private Plugin Creator overlay",
+    )
     args = parser.parse_args()
+    if args.creator:
+        package(creator=True)
+        raise SystemExit
     package()
     clawhub_package()
     if args.windows_runtime:

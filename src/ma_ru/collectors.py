@@ -141,7 +141,7 @@ def access_stamp(db, hub, source, sender):
         row = db.execute(
             "SELECT mode,secret FROM accounts WHERE email=?", (email,)
         ).fetchone()
-        if not row or (email in (source, sender) and row["mode"] != "send"):
+        if not row or (email in (source, sender) and not accounts.can_send(row["mode"])):
             return None
         parts.append(accounts.revision_of(row["secret"]))
     return hashlib.sha256("".join(parts).encode()).hexdigest()

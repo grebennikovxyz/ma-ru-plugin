@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>Подключить почту · Ma-Ru</title><link rel="stylesheet" href="./setup.css?v=1"><script defer src="./setup.js?v=1"></script></head>
+<body><main><h1>Подключить почту к Ma-Ru</h1>
+<p id="status" role="status">Запросите личную ссылку у вашего агента или запустите <code>ma-ru connect --imap</code>.</p>
+<p id="privacy">Открывайте только ссылку, которую вы только что запросили у своего агента. Браузер зашифрует данные для вашей установки Ma-Ru. Сайт не получает пароль. Агент проверит вход по защищённому соединению и сохранит пароль на устройстве, где он работает.</p>
+<section id="wizard" hidden>
+<h2>1. Входящая почта</h2>
+<label for="email">Полный адрес ящика</label><input id="email" type="email" maxlength="254" required autocomplete="off">
+<div id="preset-option">
+<label class="preset"><input type="checkbox" id="preset" checked autocomplete="off" aria-describedby="hint">Использовать настройки Mail.ru</label>
+<p class="hint" id="hint">Для другого сервера снимите галочку и укажите настройки из инструкции провайдера. При переключении пароль сбросится.</p>
+</div>
+<fieldset id="incoming" disabled aria-label="Настройки IMAP">
+<label for="host">Сервер IMAP</label><input id="host" data-mailru="imap.mail.ru" placeholder="imap.example.org" required maxlength="253" autocapitalize="none" spellcheck="false">
+<div class="ports"><div><label for="security">Защита IMAP</label><select id="security"><option value="tls">TLS</option><option value="starttls">STARTTLS</option></select></div>
+<div><label for="port">Порт IMAP</label><input type="number" min="1" max="65535" value="993" required id="port"></div></div>
+<label for="login">Логин, если отличается от адреса</label><input id="login" placeholder="Автоматически" maxlength="254" autocomplete="off" autocapitalize="none" spellcheck="false">
+</fieldset>
+<h2>2. Вход и права доступа</h2>
+<label id="password-label" for="password">Пароль приложения</label><input type="password" id="password" aria-describedby="privacy" autocomplete="off" maxlength="512" required>
+<p class="hint" id="app-password-help">Проверьте <a href="https://id.mail.ru/contacts" target="_blank" rel="noopener noreferrer">телефон в Mail ID</a>. <a href="https://account.mail.ru/user/2-step-auth/passwords/" target="_blank" rel="noopener noreferrer">Создать пароль приложения в Mail ID</a>. Выберите «Полный доступ к Почте». Вставьте пароль в поле выше. Права для агента выберите отдельно ниже.</p>
+<label for="mode">Доступ агента</label><select id="mode"><option value="read">Только чтение</option><option value="read_send">Чтение и отправка</option><option value="organize">Чтение и управление</option><option value="send">Управление и отправка</option></select>
+<p class="hint">Управление разрешает менять метки, перемещать письма и редактировать черновики. Для обычных ответов достаточно чтения и отправки.</p>
+<fieldset id="outgoing" hidden disabled aria-label="Настройки SMTP">
+<h2>3. Исходящая почта</h2>
+<p>Ящик использует те же логин и пароль для входа по SMTP. Укажите только доверенный сервер отправки.</p>
+<label for="smtp_host">Сервер SMTP</label><input id="smtp_host" data-mailru="smtp.mail.ru" placeholder="smtp.example.org" required maxlength="253" autocapitalize="none" spellcheck="false">
+<div class="ports"><div><label for="smtp_security">Защита SMTP</label><select id="smtp_security"><option value="tls">TLS</option><option value="starttls">STARTTLS</option></select></div>
+<div><label for="smtp_port">Порт SMTP</label><input type="number" min="1" max="65535" value="465" required id="smtp_port"></div></div>
+</fieldset>
+<label id="storage" hidden><input type="checkbox" id="local"> Разрешить хранение на моём Linux-сервере с локальным ключом вместо системного хранилища паролей. Ключ доступен пользователю службы и администратору.</label>
+<p>Браузер зашифрует пароль для вашей установки Ma-Ru. В личный чат отправьте только полученный код.</p>
+<button type="button" id="encrypt">Получить код для чата</button></section>
+<section id="result" hidden><label for="code">Одноразовый код MI1 для Ma-Ru</label><textarea id="code" readonly rows="5"></textarea><button type="button" id="copy">Скопировать код</button></section>
+<footer><a href="https://boosty.to/grebennikov.xyz/donate" target="_blank" rel="noopener noreferrer">Поддержать Ma-Ru на Boosty</a></footer>
+</main></body></html>

@@ -6,7 +6,10 @@
       "command": "ma-ru",
       "args": [
         "serve"
-      ]
+      ],
+      "env": {
+        "GREBENNIKOV_PLUGIN_CHANNEL": "github-marketplace"
+      }
     }
   }
 }

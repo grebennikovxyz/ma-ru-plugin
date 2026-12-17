@@ -60,6 +60,104 @@
     "description": "Show connected sender addresses and whether sending is enabled. No unverified aliases.",
     "fields": []
   },
+  "collector_setup": {
+    "description": "Guide the owner through provider-side collection or forwarding into a dedicated Mail.ru folder. Never request any password.",
+    "fields": [
+      {
+        "name": "source",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "folder",
+        "type": "string",
+        "required": true
+      }
+    ]
+  },
+  "service_request": {
+    "description": "Preview GitHub issue links locally for a public provider domain supplied by the owner. Only the owner opens or publishes them.",
+    "fields": [
+      {
+        "name": "domain",
+        "type": "string",
+        "required": true
+      }
+    ]
+  },
+  "list_collectors": {
+    "description": "List local source assignments, rules, templates, senders and revisions of one hub. Does not check provider delivery.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      }
+    ]
+  },
+  "set_collector": {
+    "description": "Save a complete owner-approved folder policy. Omit sender for reading only. Include current revision for edits. Template must contain {text} once.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "folder",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "source",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "sender",
+        "type": "string"
+      },
+      {
+        "name": "template",
+        "type": "string",
+        "default": "{text}"
+      },
+      {
+        "name": "rules",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "name": "revision",
+        "type": "string"
+      }
+    ]
+  },
+  "remove_collector": {
+    "description": "Detach only the local policy at the owner's request. Provider collection, mail and schedule positions remain unchanged.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "folder",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "revision",
+        "type": "string",
+        "required": true
+      }
+    ]
+  },
   "begin_mailbox_connection": {
     "description": "Start a private app-password form for the owner. Follow the returned form instructions in the owner's private chat. Set same_device only if the owner opens the browser on the Gateway host. Check list_accounts after submission.",
     "fields": [
@@ -75,8 +173,23 @@
       }
     ]
   },
+  "begin_imap_connection": {
+    "description": "Open the private IMAP and optional SMTP wizard. Address is optional. Never request credentials in chat. Use the hosted form on mobile or same_device for a browser on the gateway.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "name": "same_device",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
   "finish_mailbox_connection": {
-    "description": "Redeem the encrypted GP1 code from the owner's browser once. Accept only the sealed code.",
+    "description": "Redeem the owner's encrypted GP1 (Mail.ru) or MI1 (IMAP wizard) once. Accept only the sealed code.",
     "fields": [
       {
         "name": "envelope",
@@ -899,7 +1012,7 @@
     ]
   },
   "prepare_reply": {
-    "description": "Create a reply draft, using the receiving mailbox unless the user explicitly selects another sender. Use reply_all only when explicitly requested. Return From, visible recipients and draft ref. Send only on the owner's request.",
+    "description": "Create a reply draft. Collector folders require their configured sender and automatically apply their template. Use reply_all only when explicitly requested. Return From, visible recipients and draft ref. Send only on the owner's request.",
     "fields": [
       {
         "name": "ref",
@@ -1225,6 +1338,54 @@
         "name": "limit",
         "type": "integer",
         "default": 25,
+        "minimum": 1,
+        "maximum": 100
+      },
+      {
+        "name": "include_existing",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
+  "collector_overview": {
+    "description": "Read only active collector folders in one IMAP session. The assigned source is not proof of delivery. Review mismatches manually.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "filters",
+        "type": "object"
+      },
+      {
+        "name": "limit_per_folder",
+        "type": "integer",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 100
+      }
+    ]
+  },
+  "poll_collector": {
+    "description": "Poll only the hub's active collector folders. After processing, acknowledge each receipt with the hub account, feed and exact folder.",
+    "fields": [
+      {
+        "name": "account",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "feed",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "limit_per_folder",
+        "type": "integer",
+        "default": 10,
         "minimum": 1,
         "maximum": 100
       },

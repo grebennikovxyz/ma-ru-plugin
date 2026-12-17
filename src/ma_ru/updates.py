@@ -67,7 +67,8 @@ def state(db):
     }
 
 
-def check(*, force=False):
+def check(*, force=False, all_channels=False):
+    """Reserve one daily run for this profile before contacting any channel."""
     now = int(time.time())
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -80,17 +81,23 @@ def check(*, force=False):
     try:
         latest = fetch()
     except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError):
-        with database() as db:
-            db.execute(
+        latest = None
+    with database() as db:
+        if latest is None:
+            changed = db.execute(
                 "UPDATE release_checks SET failed=1 WHERE id=1 AND attempt=?", (now,)
             )
-            return state(db)
-    with database() as db:
-        db.execute(
-            "UPDATE release_checks SET success=?, latest=?, failed=0 WHERE id=1 AND attempt=?",
-            (now, latest, now),
-        )
-        return state(db)
+        else:
+            changed = db.execute(
+                "UPDATE release_checks SET success=?, latest=?, failed=0 WHERE id=1 AND attempt=?",
+                (now, latest, now),
+            )
+        result = state(db)
+    if all_channels and changed.rowcount and (force or result["automatic_check"]):
+        from .plugin_catalog import catalog
+
+        catalog.refresh_channels(now, latest)
+    return result
 
 
 def status(
@@ -107,13 +114,9 @@ def status(
         legacy = state(db)
     source = report["installed_from"]
     if refresh or (scheduled and report["automatic"]):
-        legacy = check(force=refresh)
-        if all_channels or source != "unknown":
-            # Reuse the one GitHub request, including its failure. Never issue a
-            # second request to compensate for offline or invalid metadata.
-            catalog.refresh(
-                refresh, legacy["latest"] if not legacy["check_failed"] else False
-            )
+        sync_channels = all_channels or scheduled or source != "unknown"
+        legacy = check(force=refresh, all_channels=sync_channels)
+        if sync_channels:
             report = catalog.check_plugin_updates(refresh=False)
     if source == "unknown":
         # Existing installations without channel metadata have always used GitHub.

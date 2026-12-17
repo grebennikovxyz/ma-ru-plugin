@@ -29,6 +29,18 @@ def network(monkeypatch):
     return imap, smtp, implicit
 
 
+def test_limited_sending_still_requires_verified_smtp(network):
+    _, _, smtp = network
+    with pytest.raises(accounts.Problem, match="SMTP"):
+        transport.connect(EMAIL, PASSWORD, "read_send", settings=SETTINGS)
+    config = dict(SETTINGS, smtp_host="send.example.org")
+    transport.connect(EMAIL, PASSWORD, "read_send", settings=config)
+    smtp.assert_called_once()
+    assert accounts.current(EMAIL).settings.smtp_host == "send.example.org"
+    with pytest.raises(accounts.Problem):
+        accounts.current(EMAIL, "organize")
+
+
 def test_private_profile_reopens_on_selected_server_only(network):
     imap, smtp, implicit = network
     transport.connect(EMAIL, PASSWORD, "organize", settings=SETTINGS)

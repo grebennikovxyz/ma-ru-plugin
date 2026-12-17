@@ -34,6 +34,6 @@ if __name__ == "__main__":
 - Claude Code and Codex read the bundled manifests from the repository. The release workflow checks both before building.
 - ClawHub plugin and standalone skill publication each have a separate job. Check both jobs and their public verification.
 - {pickaplugin()}
-- [ ] Update the existing private Ma-Ru plugin through Plugin Creator using `ma-ru-{VERSION}.zip`. Confirm the version on the existing plugin.
+- [ ] Update the existing private Ma-Ru plugin through Plugin Creator using `ma-ru-{VERSION}-creator.zip` built by `python scripts/package.py --creator`. Confirm the version on the existing plugin.
 - [ ] For an approved OpenAI desktop publisher, review changes and upload the new ZIP in the [submission portal](https://platform.openai.com/plugins) when required. Record the review or publication receipt. Keep this item pending if the organization has not been allowlisted.
 """)

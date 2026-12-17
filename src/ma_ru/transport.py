@@ -12,6 +12,7 @@ from .accounts import (
     ImapSettings,
     Problem,
     address,
+    can_send,
     check_identity,
     database,
     save,
@@ -72,7 +73,7 @@ def mailbox(account):
 @contextmanager
 def outgoing(account):
     cfg = account.settings
-    if cfg and (account.mode != "send" or not cfg.smtp_host):
+    if not can_send(account.mode) or (cfg and not cfg.smtp_host):
         raise Problem("Для отправки подключите SMTP в мастере IMAP.")
     context = ssl.create_default_context()
     starttls = cfg is not None and cfg.smtp_security == "starttls"
@@ -129,7 +130,7 @@ def verify(email, password, mode, *, settings=None):
         check_identity(db, account)
     with mailbox(account) as client:
         client.list_folders()
-    if mode == "send":
+    if can_send(mode):
         with outgoing(account):
             pass
     return account

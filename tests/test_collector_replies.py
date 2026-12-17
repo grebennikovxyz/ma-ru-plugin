@@ -162,6 +162,27 @@ def test_reply_all_excludes_imported_addresses_even_outside_collector(hub):
     )
 
 
+@pytest.mark.parametrize("cross_account", [False, True])
+def test_read_send_supports_direct_collector_reply_without_saving_a_draft(
+    hub, monkeypatch, cross_account
+):
+    ref, boxes = hub
+    monkeypatch.setattr(delivery, "mailbox", lambda a: nullcontext(boxes[a.email]))
+    sender = SENDER if cross_account else ref.account
+    for email in (SOURCE, sender):
+        accounts.save(accounts.Account(email, "read_send", "fixture"))
+    configure(ref, sender)
+    with pytest.raises(accounts.Problem, match="режим доступа"):
+        draft(ref)
+    letter = outbox.Letter(subject="reply", text="Ответ", reply_to_message=ref)
+    result = asyncio.run(server.send_email(sender, uuid4(), letter, consent()))
+    assert (
+        "Отдел заказов"
+        in mail.PARSER.parsebytes(record(result["job_id"])["mime"]).get_content()
+    )
+    assert not boxes[sender].data["Drafts"]
+
+
 def test_generic_reply_template_and_recipient(hub):
     ref, _ = hub
     configure(ref, ref.account)
