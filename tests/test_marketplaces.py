@@ -146,6 +146,39 @@ def test_retry_verifies_the_existing_public_artifact(channel, tmp_path, monkeypa
         release.published(channel, skill)
 
 
+def test_publication_read_retries_timeouts_without_uploading(monkeypatch):
+    import io
+    from urllib.error import URLError
+
+    errors = [URLError(TimeoutError("timed out")), HTTPError("url", 503, "", {}, None)]
+    waits = []
+
+    def flaky(request, timeout):
+        if errors:
+            raise errors.pop(0)
+        return io.BytesIO(b'{"state":"pending"}')
+
+    monkeypatch.setattr(release, "urlopen", flaky)
+    monkeypatch.setattr(release.time, "sleep", waits.append)
+    assert release.read_json(release.REGISTRY)["state"] == "pending"
+    assert len(waits) == 2 and waits[1] > waits[0] > 0
+
+
+@pytest.mark.parametrize("code,attempts", [(403, 1), (404, 1), (502, 3)])
+def test_publication_read_is_bounded_and_preserves_errors(monkeypatch, code, attempts):
+    calls = []
+
+    def unavailable(request, timeout):
+        calls.append(request.full_url)
+        raise HTTPError(request.full_url, code, "", {}, None)
+
+    monkeypatch.setattr(release, "urlopen", unavailable)
+    monkeypatch.setattr(release.time, "sleep", lambda _: None)
+    with pytest.raises(HTTPError) as error:
+        release.read_json(release.REGISTRY)
+    assert error.value.code == code and len(calls) == attempts
+
+
 def test_only_http_404_means_absent(monkeypatch, tmp_path):
     for code in (404, 403, 503):
 

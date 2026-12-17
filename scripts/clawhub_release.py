@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -32,8 +32,21 @@ def read_json(url):
     )
     if url == LATEST_RELEASE and (token := os.environ.get("GH_TOKEN")):
         request.add_unredirected_header("Authorization", f"Bearer {token}")
-    with urlopen(request, timeout=25) as reply:
-        return json.load(reply)
+    # Only retry idempotent reads. An upload may already be pending moderation.
+    delays = iter((5, 15))
+    while True:
+        try:
+            with urlopen(request, timeout=25) as reply:
+                return json.load(reply)
+        except (URLError, TimeoutError, ConnectionError) as error:
+            delay = next(delays, None)
+            if delay is None:
+                raise
+            if isinstance(error, HTTPError):
+                if error.code not in (408, 500, 502, 503, 504):
+                    raise
+                error.close()
+            time.sleep(delay)
 
 
 def published(channel, archive):
