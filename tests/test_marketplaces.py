@@ -16,6 +16,24 @@ def test_checkout_matches_marketplaces():
     marketplace_versions.synchronize()
 
 
+def test_only_github_release_check_receives_the_actions_token(monkeypatch):
+    import io
+
+    seen = []
+
+    def inspect(request, timeout):
+        seen.append((request.get_header("Authorization"), dict(request.headers)))
+        return io.BytesIO(b"{}")
+
+    monkeypatch.setenv("GH_TOKEN", "fixture")
+    monkeypatch.setattr(release, "urlopen", inspect)
+    release.read_json(f"https://api.github.com/repos/{release.REPO}/releases/latest")
+    release.read_json(f"{release.REGISTRY}/api/v1/skills/ma-ru")
+    assert [auth for auth, _ in seen] == ["Bearer fixture", None]
+    # urllib copies regular headers when following redirects.
+    assert all("Authorization" not in headers for _, headers in seen)
+
+
 def test_channel_metadata_for_manual_and_creator_archives(tmp_path, monkeypatch):
     from zipfile import ZipFile
 

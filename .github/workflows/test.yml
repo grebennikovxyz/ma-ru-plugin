@@ -124,6 +124,7 @@ jobs:
         run: python3 scripts/clawhub_release.py "${{ matrix.channel }}" --dry-run
       - name: Publish and verify public files
         env:
+          GH_TOKEN: ${{ github.token }}
           CLAWHUB_TOKEN: ${{ secrets.CLAWHUB_TOKEN }}
           CLAWHUB_CONFIG_PATH: ${{ runner.temp }}/ma-ru-clawhub.json
         run: |

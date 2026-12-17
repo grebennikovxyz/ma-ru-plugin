@@ -19,6 +19,7 @@ REPO = f"{OWNER}/ma-ru-plugin"
 PACKAGE = f"@{OWNER}/ma-ru"
 SKILL = PLUGIN / "skills/ma-ru"
 REGISTRY = "https://clawhub.ai"
+LATEST_RELEASE = f"https://api.github.com/repos/{REPO}/releases/latest"
 
 
 def read_json(url):
@@ -29,6 +30,8 @@ def read_json(url):
             "Accept": "application/json",
         },
     )
+    if url == LATEST_RELEASE and (token := os.environ.get("GH_TOKEN")):
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
     with urlopen(request, timeout=25) as reply:
         return json.load(reply)
 
@@ -84,12 +87,7 @@ def main():
     if not args.dry_run:
         if os.environ.get("GITHUB_REF") != f"refs/tags/{tag}":
             raise SystemExit("Publish from the matching release tag.")
-        if (
-            read_json(f"https://api.github.com/repos/{REPO}/releases/latest")[
-                "tag_name"
-            ]
-            != tag
-        ):
+        if read_json(LATEST_RELEASE)["tag_name"] != tag:
             raise SystemExit(
                 "Only the latest stable GitHub release can update the latest registry tag."
             )
@@ -150,7 +148,9 @@ def main():
     executable = shutil.which("clawhub")
     if not executable:
         raise SystemExit("Install clawhub@0.27.0 to run the publisher.")
-    subprocess.run([executable, *cmd], check=True, cwd=ROOT)
+    env = os.environ.copy()
+    env.pop("GH_TOKEN", None)
+    subprocess.run([executable, *cmd], check=True, cwd=ROOT, env=env)
     if not args.dry_run:
         for attempt in range(21):
             if published(args.channel, args.archive):
