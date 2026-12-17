@@ -135,13 +135,16 @@ def poll(
     *,
     recovering=False,
     refs_only=False,
+    scan=None,
 ):
-    allow(account.email, folder, client)
+    allow(account.email, folder, None if scan else client)
     info = client.select_folder(folder, readonly=True)
     validity, ceiling = info[b"UIDVALIDITY"], info[b"UIDNEXT"] - 1
     key = (account.email, folder, name)
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
+        if scan:
+            scan.check(folder, validity, db)
         row = db.execute(
             "SELECT * FROM feeds WHERE email=? AND folder=? AND name=?", key
         ).fetchone()
@@ -182,6 +185,8 @@ def poll(
     if not batch and (expected or receipt):
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
+            if scan:
+                scan.check(folder, validity, db)
             if receipt:
                 current = db.execute(
                     "SELECT 1 FROM feeds WHERE email=? AND folder=? AND name=? AND receipt=?",
@@ -216,13 +221,19 @@ def poll(
             for uid in requested
         ]
     else:
-        messages = summaries(client, account, folder, validity, requested)
-    require_active(client, account, folder)
+        messages = summaries(client, account, folder, validity, requested, scan=scan)
+    if scan:
+        scan.check(folder, validity)
+        connection_id(account)
+    else:
+        require_active(client, account, folder)
     missing = sorted(set(expected) - {m["ref"]["uid"] for m in messages})
     if receipt:
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
             connection_id(account)
+            if scan:
+                scan.check(folder, validity, db)
             if not db.execute(
                 """UPDATE feed_batches SET missing=?
                    WHERE email=? AND folder=? AND name=? AND receipt=?""",

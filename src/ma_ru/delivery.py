@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 from filelock import FileLock, Timeout
 from pydantic import BaseModel, Field
 
-from . import accounts, folders, knowledge, mail, outbox
+from . import accounts, collector_replies, folders, knowledge, mail, outbox
 from .accounts import Problem, current, database
 from .transport import mailbox
 
@@ -94,7 +94,7 @@ def origins(ref):
             "SELECT sources FROM draft_origins WHERE email=? AND ref=?",
             (ref.account, ref.model_dump_json()),
         ).fetchone()
-    return [mail.Ref(**s) for s in json.loads(row[0])] if row else []
+    return collector_replies.load_sources(row[0]) if row else []
 
 
 def spawn(job):
@@ -169,6 +169,9 @@ async def enqueue(acc, request, fingerprint, msg, sources, draft, ctx, client):
         return found
     if not msg.get("Message-ID"):
         msg["Message-ID"] = outbox.new_message_id(acc)
+    with database() as db:
+        bound = collector_replies.check(db, acc.email, msg, sources, draft)
+    bound_original = None
     recipients = outbox.envelope(acc, msg)
     for h in ("To", "Cc", "Bcc"):
         if any(v.defects for v in msg.get_all(h, [])):
@@ -182,6 +185,9 @@ async def enqueue(acc, request, fingerprint, msg, sources, draft, ctx, client):
                 continue
             with mailbox(current(s.account)) as origin:
                 sender = mail.reply_source(origin, s, current(s.account))
+            if s == bound:
+                bound_original = sender
+                collector_replies.prepare(s, acc.email, sender)
             original = {a for a, _ in knowledge.addresses(sender, ("From",))}
             reply_to = [a for a, _ in knowledge.addresses(sender, ("Reply-To",))]
             summary.setdefault("reply_sources", []).append(
@@ -217,6 +223,7 @@ async def enqueue(acc, request, fingerprint, msg, sources, draft, ctx, client):
         found = previous(db, acc.email, request, digest)
         if found:
             return found
+        collector_replies.check(db, acc.email, msg, sources, draft, bound_original)
         if draft:
             outbox.ensure_available(db, draft, msg.get("Message-ID"))
             protection = db.execute(
@@ -353,7 +360,7 @@ def listing(email, job=None):
     result = []
     for r in rows:
         try:
-            allowed([mail.Ref(**s) for s in json.loads(r["sources"])])
+            allowed(collector_replies.load_sources(r["sources"]))
         except Problem:
             result.append({"job_id": r["id"], "state": r["state"], "restricted": True})
         else:
@@ -380,8 +387,11 @@ def edit_locked(acc, job, patch):
         row = db.execute(
             "SELECT * FROM delivery_jobs WHERE email=? AND id=?", (acc.email, job)
         ).fetchone()
-    sources = [mail.Ref(**s) for s in json.loads(row["sources"])]
+    sources = collector_replies.load_sources(row["sources"])
     allowed(sources)
+    if row["draft_ref"]:
+        previous_draft = mail.Ref.model_validate_json(row["draft_ref"])
+        sources = [s for s in sources if s != previous_draft]
     if row["state"] == "saving_draft":
         marker = json.loads(row["result"])
         with mailbox(acc) as client:
@@ -470,6 +480,7 @@ def edit_locked(acc, job, patch):
     )
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
+        collector_replies.check(db, acc.email, msg, sources)
         if prior_ref:
             outbox.ensure_available(db, prior_ref)
         if not db.execute(
@@ -568,7 +579,7 @@ def awake_time():
 
 def dispatch(row, last_tick, awake_tick=None):
     job = row["id"]
-    sources = [mail.Ref(**s) for s in json.loads(row["sources"])]
+    sources = collector_replies.load_sources(row["sources"])
 
     def permissions(db):
         emails = sorted({row["email"], *(ref.account for ref in sources)})
@@ -590,14 +601,26 @@ def dispatch(row, last_tick, awake_tick=None):
         ]
 
     try:
+        msg = mail.PARSER.parsebytes(row["mime"])
+        draft = (
+            mail.Ref.model_validate_json(row["draft_ref"]) if row["draft_ref"] else None
+        )
+        original = None
         with database() as db:
+            db.execute("BEGIN")
             snapshot = permissions(db)
+            bound = collector_replies.check(db, row["email"], msg, sources, draft)
         acc = current(row["email"], "send")
         allowed(sources)
-        if row["draft_ref"]:
-            ref = mail.Ref.model_validate_json(row["draft_ref"])
+        if bound:
+            hub = current(bound.account)
+            with mailbox(hub) as client:
+                original = mail.reply_source(client, bound, hub)
+            with database() as db:
+                collector_replies.check(db, acc.email, msg, sources, draft, original)
+        if draft:
             with mailbox(acc) as client:
-                live = mail.raw_message(client, ref, acc).as_bytes()
+                live = mail.raw_message(client, draft, acc).as_bytes()
             if hashlib.sha256(live).hexdigest() != row["digest"]:
                 raise Problem("Черновик изменился. Отправка остановлена.")
     except Exception as exc:  # noqa: BLE001 - Stop on every preflight failure.
@@ -642,6 +665,7 @@ def dispatch(row, last_tick, awake_tick=None):
 
     def before_submit(db):
         # A permission or connection can change while SMTP authenticates.
+        collector_replies.check(db, acc.email, msg, sources, draft, original)
         if (
             permissions(db) != snapshot
             or not db.execute(
@@ -655,7 +679,7 @@ def dispatch(row, last_tick, awake_tick=None):
             acc,
             row["request"],
             row["digest"],
-            mail.PARSER.parsebytes(row["mime"]),
+            msg,
             before_submit=before_submit,
         )
     except Exception as exc:  # noqa: BLE001 - Reconcile even an unexpected SMTP failure.

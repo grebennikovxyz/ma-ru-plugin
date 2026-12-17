@@ -421,19 +421,27 @@ def indexed_headers(client, account, folder, validity, uids, budget):
     return cached, len(missing) - pending, pending
 
 
-def summaries(client, account, folder, validity, uids):
+def summaries(client, account, folder, validity, uids, *, scan=None):
     if not uids:
         return []
+    if scan:
+        scan.check(folder, validity)
     rows = client.fetch(uids, [HEADER_PEEK, "FLAGS", "RFC822.SIZE"])
     from . import knowledge
 
-    with database() as db:
-        registered = db.execute(
-            "SELECT 1 FROM accounts WHERE email=?", (account.email,)
-        ).fetchone()
-    catalog = folder_policy.catalog(client, account.email) if registered else []
+    if scan:
+        registered = True
+        catalog = scan.catalog
+    else:
+        with database() as db:
+            registered = db.execute(
+                "SELECT 1 FROM accounts WHERE email=?", (account.email,)
+            ).fetchone()
+        catalog = folder_policy.catalog(client, account.email) if registered else []
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
+        if scan:
+            scan.check(folder, validity, db)
         if registered or account.revision is not None:
             connection_id(account)
         if not READ_ONLY.get() and folder in knowledge.visible(
@@ -477,11 +485,17 @@ def summaries(client, account, folder, validity, uids):
             continue
         msg = fetched_headers(row)
         ref = Ref(account=account.email, folder=folder, validity=validity, uid=uid)
-        result.append(summary(ref, row, msg))
+        item = summary(ref, row, msg)
+        if scan:
+            item.update(scan.annotate(folder, msg))
+        result.append(item)
     attach_local_labels(account.email, result)
-    if not READ_ONLY.get():
+    if not scan and not READ_ONLY.get():
         knowledge.refresh_export(client, account)
-    folder_policy.allow(account.email, folder, client)
+    if scan:
+        scan.check(folder, validity)
+    else:
+        folder_policy.allow(account.email, folder, client)
     if registered or account.revision is not None:
         connection_id(account)
     return result
@@ -537,11 +551,21 @@ def attach_local_labels(email, result):
 
 
 def search_folder(
-    client, account, folder, filters, limit, before_ref=None, *, ids_only=False
+    client,
+    account,
+    folder,
+    filters,
+    limit,
+    before_ref=None,
+    *,
+    ids_only=False,
+    scan=None,
 ):
-    folder_policy.allow(account.email, folder, client)
+    folder_policy.allow(account.email, folder, None if scan else client)
     info = client.select_folder(folder, readonly=True)
     validity = info[b"UIDVALIDITY"]
+    if scan:
+        scan.check(folder, validity)
     if before_ref and (before_ref.folder, before_ref.account, before_ref.validity) != (
         folder,
         account.email,
@@ -570,7 +594,7 @@ def search_folder(
                 for uid in page
             ]
             if ids_only
-            else summaries(client, account, folder, validity, page)
+            else summaries(client, account, folder, validity, page, scan=scan)
         ),
         "next_before": Ref(
             account=account.email, folder=folder, validity=validity, uid=page[-1]
@@ -603,9 +627,13 @@ def raw_message(client, ref, account):
 
 def reply_source(client, ref, account):
     checked_folder(client, ref, account)
-    row = client.fetch([ref.uid], [HEADER_PEEK]).get(ref.uid)
+    row = client.fetch([ref.uid], [HEADER_PEEK, "FLAGS"]).get(ref.uid)
     if row is None:
         raise Problem("Письмо перемещено. Повторите поиск.")
+    if b"FLAGS" not in row or any(
+        flag.lower() == rb"\deleted" for flag in row[b"FLAGS"]
+    ):
+        raise Problem("Письмо помечено удалённым или недоступно. Повторите поиск.")
     return fetched_headers(row)
 
 

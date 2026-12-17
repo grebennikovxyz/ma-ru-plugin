@@ -34,12 +34,16 @@ SYSTEM_ROOTS = {
 
 def rules(email):
     with database() as db:
-        return {
-            r["folder"]: (r["mode"], r["delimiter"])
-            for r in db.execute(
-                "SELECT folder,mode,delimiter FROM folder_rules WHERE email=?", (email,)
-            )
-        }
+        return read_rules(db, email)
+
+
+def read_rules(db, email):
+    return {
+        r["folder"]: (r["mode"], r["delimiter"])
+        for r in db.execute(
+            "SELECT folder,mode,delimiter FROM folder_rules WHERE email=?", (email,)
+        )
+    }
 
 
 def under(folder, parent, delimiter):

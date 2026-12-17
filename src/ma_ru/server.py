@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 from datetime import date
+from imaplib import IMAP4
 from itertools import islice
 from typing import Annotated, Literal
 from uuid import UUID
@@ -13,6 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from . import (
     bulk,
+    collector_replies,
+    collectors,
     conversations,
     delivery,
     downloads,
@@ -102,6 +105,49 @@ def list_accounts() -> dict:
 def list_sending_addresses() -> list[dict]:
     """Show connected sender addresses and whether sending is enabled. No unverified aliases."""
     return [{**row, "can_send": row["mode"] == "send"} for row in profiles()]
+
+
+@mcp.tool(annotations=READ)
+def collector_setup(source: Short, account: Short, folder: Short) -> dict:
+    """Guide the owner through provider-side collection or forwarding into a dedicated Mail.ru folder. Never request any password."""
+    return collectors.setup(source, account, folder)
+
+
+@mcp.tool(annotations=READ)
+def service_request(domain: Short) -> dict:
+    """Preview GitHub issue links locally for a public provider domain supplied by the owner. Only the owner opens or publishes them."""
+    return collectors.request_links(domain)
+
+
+@mcp.tool(annotations=READ)
+def list_collectors(account: Short) -> dict:
+    """List local source assignments, rules, templates, senders and revisions of one hub. Does not check provider delivery."""
+    hub = address(account).lower()
+    return {"account": hub, "folders": list(collectors.configured(hub).values())}
+
+
+@mcp.tool(annotations=WRITE)
+def set_collector(
+    account: Short,
+    folder: Short,
+    source: Short,
+    sender: Short | None = None,
+    template: Annotated[str, Field(max_length=10000)] = "{text}",
+    rules: Annotated[str, Field(max_length=2000)] = "",
+    revision: Short | None = None,
+) -> dict:
+    """Save a complete owner-approved folder policy. Omit sender for reading only. Include current revision for edits. Template must contain {text} once."""
+    acc = current(account)
+    with mailbox(acc) as client:
+        return collectors.save(
+            client, acc, folder, source, sender, template, rules, revision
+        )
+
+
+@mcp.tool(annotations=WRITE)
+def remove_collector(account: Short, folder: Short, revision: Short) -> dict:
+    """Detach only the local policy at the owner's request. Provider collection, mail and schedule positions remain unchanged."""
+    return collectors.remove(address(account).lower(), folder, revision)
 
 
 @mcp.tool(annotations=LOCAL)
@@ -773,10 +819,15 @@ def prepare_reply(
     from_account: Short | None = None,
     reply_all: bool = False,
 ) -> dict:
-    """Create a reply draft, using the receiving mailbox unless the user explicitly selects another sender.
+    """Create a reply draft. Collector folders require their configured sender and automatically apply their template.
     Use reply_all only when explicitly requested. Return From, visible recipients and draft ref. Send only on the owner's request."""
-    target = current(from_account or ref.account, "organize")
     source = current(ref.account)
+    route = collector_replies.prepare(ref, from_account, None)
+    target = (
+        current(route["sender"], "send")
+        if route
+        else current(from_account or ref.account, "organize")
+    )
     with mailbox(source) as client:
         original = mail.reply_source(client, ref, source)
     subject = str(original.get("Subject") or "")
@@ -788,7 +839,9 @@ def prepare_reply(
         reply_all=reply_all,
     )
     with mailbox(target) as client:
-        return outbox.draft(client, target, letter, original=original)
+        return outbox.draft(
+            client, target, letter, original=original, expected_route=route
+        )
 
 
 @mcp.tool(annotations=WRITE)
@@ -817,8 +870,7 @@ async def send_email(
     """Queue an explicitly requested letter, with a 30-second undo window. Retry with the same request_id."""
     acc = current(account, "send")
     with mailbox(acc) as client:
-        msg = outbox.build(client, acc, letter)
-        sources = letter.sources()
+        msg, sources, _ = outbox.compose(client, acc, letter)
         return await delivery.enqueue(
             acc,
             request_id,
@@ -1018,7 +1070,7 @@ def poll_new(
         )
 
 
-def grouped_mailboxes(scopes, filters, feed, limit, include_existing):
+def grouped_mailboxes(scopes, filters, feed, limit, include_existing, *, scan=None):
     names = {r["email"]: r.get("name", r["email"]) for r in profiles()}
     if scopes is None:
         scopes = [MailboxScope(account=email) for email in names]
@@ -1035,7 +1087,11 @@ def grouped_mailboxes(scopes, filters, feed, limit, include_existing):
                 feeds.public_feed(acc, feed)
                 recovering = feeds.prepare(acc, feed, "")
             with mailbox(acc) as client:
-                catalog = policy.catalog(client, email)
+                catalog = policy.catalog(
+                    client, email, scan.permissions if scan else None
+                )
+                if scan:
+                    scan.catalog = catalog
                 policy.check_blocked_roots(catalog)
                 eligible = policy.active(catalog, scope.folders)
                 if scope.folders is not None:
@@ -1049,11 +1105,21 @@ def grouped_mailboxes(scopes, filters, feed, limit, include_existing):
                 for item in eligible:
                     folder = item["folder"]
                     row = {"folder": folder, "mode": item["mode"]}
+                    if scan:
+                        route = scan.routes[folder]
+                        row.update(
+                            {
+                                k: route[k]
+                                for k in ("source", "sender", "reply_enabled", "rules")
+                            }
+                        )
                     group["folders"].append(row)
                     try:
                         if feed is None:
                             row.update(
-                                mail.search_folder(client, acc, folder, filters, limit)
+                                mail.search_folder(
+                                    client, acc, folder, filters, limit, scan=scan
+                                )
                             )
                         else:
                             row.update(
@@ -1065,17 +1131,68 @@ def grouped_mailboxes(scopes, filters, feed, limit, include_existing):
                                     limit,
                                     include_existing or starts[folder],
                                     recovering=folder in retries,
+                                    scan=scan,
                                 )
                             )
                     except Problem as exc:
                         row["error"] = str(exc)
+                    except IMAP4.abort:
+                        raise
+                    except IMAP4.error:
+                        row["error"] = (
+                            "Сервер IMAP отклонил команду для этой папки. Проверьте её доступность."
+                        )
+                if (
+                    scan
+                    and not mail.READ_ONLY.get()
+                    and any(item.get("messages") for item in group["folders"])
+                ):
+                    connection_id(acc)
+                    knowledge.refresh_export(client, acc, catalog=catalog)
         except Problem as exc:
             group["error"] = str(exc)
         except (KeyringError, OSError):
             group["error"] = (
                 "Не удалось открыть подключение или системное хранилище этого ящика."
             )
+        if scan:
+            if scan.permissions != policy.rules(
+                email
+            ) or scan.routes != collectors.configured(email):
+                group.update(
+                    folders=[],
+                    error="Правила или доступ изменились. Повторите проверку сборщика.",
+                )
+            elif "error" not in group:
+                connection_id(acc)
     return {"mailboxes": groups}
+
+
+def _collect(account, filters, feed, limit, include_existing):
+    scan = collectors.Scan(address(account).lower())
+    scope = MailboxScope(account=scan.hub, folders=list(scan.routes))
+    return grouped_mailboxes(
+        [scope], filters, feed, limit, include_existing, scan=scan
+    )["mailboxes"][0]
+
+
+@mcp.tool(annotations=NONDESTRUCTIVE_WRITE)
+def collector_overview(
+    account: Short, filters: Filter | None = None, limit_per_folder: PageSize = 5
+) -> dict:
+    """Read only active collector folders in one IMAP session. The assigned source is not proof of delivery. Review mismatches manually."""
+    return _collect(account, filters or Filter(), None, limit_per_folder, False)
+
+
+@mcp.tool(annotations=NONDESTRUCTIVE_WRITE)
+def poll_collector(
+    account: Short,
+    feed: Short,
+    limit_per_folder: PageSize = 10,
+    include_existing: bool = False,
+) -> dict:
+    """Poll only the hub's active collector folders. After processing, acknowledge each receipt with the hub account, feed and exact folder."""
+    return _collect(account, None, feed, limit_per_folder, include_existing)
 
 
 @mcp.tool(annotations=NONDESTRUCTIVE_WRITE)

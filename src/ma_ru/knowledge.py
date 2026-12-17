@@ -490,17 +490,18 @@ def save_fact(
         return dict(row)
 
 
-def refresh_export(client, account):
+def refresh_export(client, account, *, catalog=None):
     with database() as db:
         if not db.execute(
             "SELECT 1 FROM memory_exports WHERE email=?", (account.email,)
         ).fetchone():
             return
-    recall(client, account, "", export=True)
+    recall(client, account, "", export=True, catalog=catalog)
 
 
-def recall(client, account, query, export=False):
-    catalog = folders.catalog(client, account.email)
+def recall(client, account, query, export=False, *, catalog=None):
+    if catalog is None:
+        catalog = folders.catalog(client, account.email)
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         allowed = visible(db, account.email, catalog)

@@ -14,7 +14,7 @@ from typing import Annotated
 from filelock import FileLock, Timeout
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import accounts, mail
+from . import accounts, collector_replies, mail
 from .accounts import Problem, address, database, profiles
 from .folders import allow
 from .mail import Filter, Ref, Short, raw_message, reply_source, search_folder, special
@@ -94,6 +94,10 @@ def reply_addresses(original):
 
 def reply_all_addresses(original):
     seen = {entry["email"].lower() for entry in profiles()}
+    with database() as db:
+        seen.update(
+            row[0] for row in db.execute("SELECT DISTINCT source FROM collectors")
+        )
 
     def unique(values):
         result = []
@@ -261,17 +265,50 @@ def build(client, account, letter, *, original=None):
     return msg
 
 
-def draft(client, account, letter, *, original=None):
+def compose(client, account, letter, *, original=None, expected_route=None):
+    """Create MIME and keep the verified local provenance alongside it."""
+    ref = letter.reply_to_message
+    route = None
     if letter.reply_to_message and original is None:
         original = reply_source(client, letter.reply_to_message, account)
+    if ref:
+        route = collector_replies.prepare(ref, account.email, original)
+        if expected_route and expected_route != route:
+            raise Problem("Правило сборщика изменилось. Подготовьте ответ заново.")
+        if route:
+            if letter.to or letter.cc or letter.bcc:
+                raise Problem(
+                    "Адресаты ответа сборщика определяются по исходному письму."
+                )
+            text = route["template"].replace("{text}", letter.text)
+            if len(text) > 500000:
+                raise Problem("Текст с шаблоном превышает 500000 символов.")
+            letter = letter.model_copy(update={"text": text})
     msg = build(client, account, letter, original=original)
+    sources = letter.sources()
     extra = {}
     if original is not None:
         extra = {
             "original_from": header_addresses(original, "From"),
             "reply_to": header_addresses(original, "Reply-To"),
         }
-    return save_draft(client, account, msg, letter.sources()) | extra
+    if route:
+        sources = [
+            collector_replies.ReplyRef(
+                **ref.model_dump(),
+                collector_revision=route["revision"],
+                recipient_digest=collector_replies.digest(msg),
+            )
+        ]
+        extra.update(text=letter.text, collector=route)
+    return msg, sources, extra
+
+
+def draft(client, account, letter, *, original=None, expected_route=None):
+    msg, sources, extra = compose(
+        client, account, letter, original=original, expected_route=expected_route
+    )
+    return save_draft(client, account, msg, sources) | extra
 
 
 def save_draft(client, account, msg, sources, protected=False):
@@ -281,6 +318,8 @@ def save_draft(client, account, msg, sources, protected=False):
     if sources or protected:
         # APPEND may have succeeded even when the client receives no response.
         with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            collector_replies.check(db, account.email, msg, sources)
             db.execute(
                 "INSERT INTO draft_appends VALUES(?,?,?,?,NULL)",
                 (
@@ -692,7 +731,15 @@ def revise_locked(client, account, ref, letter, sources):
                 "Найдена сохранённая версия. Повторите прежнюю правку для восстановления по Message-ID "
                 + old["message_id"]
             )
-    msg = recovered[1] if recovered else build(client, account, letter)
+    if recovered:
+        msg = recovered[1]
+        additions = letter.sources()
+    else:
+        msg, additions, _ = compose(client, account, letter)
+        if any(isinstance(s, collector_replies.ReplyRef) for s in additions):
+            raise Problem(
+                "Для ответа из сборщика подготовьте отдельный черновик из оригинала."
+            )
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         removal.check_access(db, account.email, access)
@@ -727,6 +774,13 @@ def revise_locked(client, account, ref, letter, sources):
                 raise Problem("Исходный черновик перемещён. Обновите список.")
             old_msg = mail.reply_source(client, ref, account)
             ensure_available(db, ref, old_msg.get("Message-ID"))
+            if (
+                collector_replies.check(db, account.email, old_msg, sources)
+                and additions
+            ):
+                raise Problem(
+                    "Нельзя заменить оригинал ответа сборщика. Подготовьте новый ответ."
+                )
             if not letter.sources():
                 copy_thread_headers(msg, old_msg)
             db.execute(
@@ -734,7 +788,7 @@ def revise_locked(client, account, ref, letter, sources):
                 (*key, digest, str(msg["Message-ID"])),
             )
 
-    for src in letter.sources():
+    for src in additions:
         if src not in sources:
             sources = [*sources, src]
     if recovered:
