@@ -15,7 +15,9 @@ FILTERS = "https://e.mail.ru/settings/filters"
 
 def setup(source, account, folder):
     source, account = address(source).lower(), address(account).lower()
-    configured(account)
+    profile = next((p for p in accounts.profiles() if p["email"] == account), None)
+    if not profile:
+        raise Problem("Сначала подключите основной ящик.")
     if folder.casefold() in {"inbox", *folders.SYSTEM_ROOTS} or not folder.strip():
         raise Problem("Укажите отдельную пользовательскую папку.")
     folders.allow(account, folder)
@@ -24,6 +26,24 @@ def setup(source, account, folder):
             "Выберите другой источник, чтобы исключить циклическую пересылку."
         )
     domain = source.split("@")[1]
+    result = {
+        "account": account,
+        "source": source,
+        "folder": folder,
+        "configured": False,
+        "warning": "Не передавайте пароли в чат или Ma-Ru. Сбор не даёт права отправлять письма от имени источника.",
+    }
+    if profile.get("provider") == "imap":
+        return {
+            **result,
+            "guide": None,
+            "steps": [
+                f"На сервере основного ящика {account} выделите отдельную папку «{folder}».",
+                f"В настройках {domain} включите пересылку копий на {account}. Подтвердите адрес и сохраните оригиналы.",
+                f"В основном ящике настройте фильтр для писем на {source} с перемещением в «{folder}».",
+                "Проверьте доставку на известном письме и сохраните привязку в Ma-Ru. Скрытые копии могут не совпасть с фильтром.",
+            ],
+        }
     steps = [
         f"На сайте Почты Mail.ru в основном ящике {account} создайте отдельную папку «{folder}» или выберите существующую.",
         f"Откройте сборщик на сайте {COLLECTORS} и укажите {source}. Выберите один способ доставки — сбор или пересылку.",
@@ -69,15 +89,7 @@ def setup(source, account, folder):
             "Скрытые копии, псевдонимы и пересылки могут не совпасть с фильтром. Сбор может идти с задержкой."
         ),
     ]
-    return {
-        "account": account,
-        "source": source,
-        "folder": folder,
-        "steps": steps,
-        "guide": HELP,
-        "configured": False,
-        "warning": "Не передавайте пароли в чат или Ma-Ru. Сбор не даёт права отправлять письма от имени источника.",
-    }
+    return {**result, "steps": steps, "guide": HELP}
 
 
 def request_links(domain):
@@ -153,7 +165,7 @@ def configured(hub):
     with database() as db:
         db.execute("BEGIN")
         if not db.execute("SELECT 1 FROM accounts WHERE email=?", (hub,)).fetchone():
-            raise Problem("Сначала подключите основной ящик Mail.ru.")
+            raise Problem("Сначала подключите основной ящик.")
         return entries(db, hub)
 
 

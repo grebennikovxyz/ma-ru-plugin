@@ -10,7 +10,7 @@ import pytest
 from conftest import Box, consent
 from test_delivery import record
 
-from ma_ru import accounts, delivery, mail, outbox, server
+from ma_ru import accounts, delivery, folders, mail, outbox, server
 
 SOURCE = "shop@example.org"
 SENDER = "sales@example.org"
@@ -72,6 +72,24 @@ def test_read_only_and_generic_bypass(hub):
         with pytest.raises(accounts.Problem):
             action()
     assert not any(b.data["Drafts"] for b in boxes.values())
+
+
+@pytest.mark.parametrize("method", ["fetch", "find_special_folder"])
+def test_block_during_reply_prevents_cross_account_draft(hub, monkeypatch, method):
+    ref, boxes = hub
+    configure(ref)
+    box = boxes[ref.account if method == "fetch" else SENDER]
+    operation = getattr(box, method)
+
+    def revoke(*args):
+        result = operation(*args)
+        folders.update(ref.account, ref.folder, "/", "blocked", None)
+        return result
+
+    monkeypatch.setattr(box, method, revoke)
+    with pytest.raises(accounts.Problem):
+        server.prepare_reply(ref, "Ответ")
+    assert not boxes[SENDER].data["Drafts"]
 
 
 def test_template_selected_sender_and_smtp(hub, monkeypatch):
@@ -205,8 +223,6 @@ def test_undo_window_keeps_original_policy(hub, monkeypatch, change):
     elif change == "moved":
         boxes[ref.account].data["Shop"].clear()
     else:
-        from ma_ru import folders
-
         folders.update(ref.account, ref.folder, "/", "blocked", None)
     smtp = MagicMock()
     monkeypatch.setattr(outbox, "outgoing", lambda _: nullcontext(smtp))

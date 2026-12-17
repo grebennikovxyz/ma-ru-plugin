@@ -107,6 +107,17 @@ def test_guide_wont_recommend_forwarding_to_an_unconnected_destination(env):
         server.collector_setup("source@gmail.com", env[0].email, "INBOX")
 
 
+def test_custom_hub_guide_keeps_forwarding_at_the_connected_provider(env):
+    email = "hub@example.org"
+    settings = accounts.ImapSettings("imap.example.org", 993, "tls", "private-login")
+    accounts.save(accounts.Account(email, "read", "fixture", settings=settings))
+    result = server.collector_setup("source@gmail.com", email, "Orders")
+    assert not result["configured"]
+    assert "пересыл" in str(result) and "Orders" in str(result)
+    assert "mail.ru" not in str(result).lower()
+    assert "private-login" not in str(result) and not env[1].calls
+
+
 @pytest.mark.parametrize(
     "domain", ["hr.corp", "finance.mail", "staging.intranet", "shop.home.arpa"]
 )

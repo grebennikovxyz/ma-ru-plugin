@@ -634,6 +634,9 @@ def reply_source(client, ref, account):
         flag.lower() == rb"\deleted" for flag in row[b"FLAGS"]
     ):
         raise Problem("Письмо помечено удалённым или недоступно. Повторите поиск.")
+    folder_policy.allow(account.email, ref.folder, client)
+    if account.revision is not None:
+        connection_id(account)
     return fetched_headers(row)
 
 

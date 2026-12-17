@@ -3,7 +3,7 @@
 import hashlib
 import json
 
-from . import collectors
+from . import collectors, folders
 from .accounts import Problem, database
 from .mail import Ref
 
@@ -41,6 +41,8 @@ def policy(db, ref, sender=None, original=None):
         )
     if not route:
         return None
+    if folders.blocked(ref.folder, folders.read_rules(db, ref.account)):
+        raise Problem("Доступ к исходной папке сборщика запрещён владельцем.")
     if ref.validity != route["validity"]:
         raise Problem("Папка сборщика изменилась. Проверьте привязку.")
     if not route["reply_enabled"]:
