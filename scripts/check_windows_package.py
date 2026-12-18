@@ -43,7 +43,10 @@ async def verify(folder):
             catalog = (
                 Path(__file__).resolve().parents[1] / "n8n/nodes/MaRu/catalog.json"
             )
-            assert names == set(json.loads(catalog.read_bytes())) | {"whats_new"}
+            local = Path(__file__).with_name("stdio_only.json")
+            assert names == set(json.loads(catalog.read_bytes())) | set(
+                json.loads(local.read_bytes())
+            ) | {"whats_new"}
             assert {
                 "begin_mailbox_connection",
                 "apply_bulk_labels",

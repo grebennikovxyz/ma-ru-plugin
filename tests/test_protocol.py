@@ -103,7 +103,12 @@ def test_manifest_stdio_handshake(tmp_path):
         "mcpServers"
     ]["ma-ru"]
     assert config["command"] == "ma-ru"
-    env = {**os.environ, "PYTHONUTF8": "1"}
+    env = {
+        **os.environ,
+        "PYTHONUTF8": "1",
+        "LOCALAPPDATA": str(tmp_path),
+        "XDG_STATE_HOME": str(tmp_path),
+    }
     # Windows platformdirs can use Known Folder APIs rather than LOCALAPPDATA.
     # Isolate the test store directly so CI never queries an actual user vault.
     bootstrap = "from pathlib import Path; import ma_ru.accounts as a; a.DATA=Path(__import__('sys').argv.pop(1)); import ma_ru.updates as u; u.start=lambda:None; from ma_ru.cli import main; main()"
@@ -122,6 +127,17 @@ def test_manifest_stdio_handshake(tmp_path):
             tools = (await session.list_tools()).tools
             by_name = {t.name: t for t in tools}
             assert {
+                "get_message",
+                "list_messages_by_label",
+                "list_messages_in_folder",
+                "add_message_labels",
+                "remove_message_labels",
+                "delete_message",
+                "create_attachment_link",
+                "set_mail_watch",
+                "control_mail_watch",
+                "mail_watch_results",
+                "mail_watch_status",
                 "read_message",
                 "modify_messages",
                 "send_draft",

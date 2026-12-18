@@ -35,6 +35,9 @@ TOOLS = (
     server.read_message,
     server.read_messages,
     server.read_attachment,
+    server.get_message,
+    server.list_messages_by_label,
+    server.list_messages_in_folder,
     server.read_thread,
     server.read_threads,
     server.mailbox_overview,
@@ -55,7 +58,7 @@ def _reader(function):
 
 for function in TOOLS:
     description = {
-        "read_message": "Read without marking seen or learning contacts. Use compact=true to get plain text from HTML on every page.",
+        "read_message": "Read without marking seen or learning contacts. Use format=metadata for headers only, or text, sanitized html or markdown. Keep the format across pages.",
         "read_messages": "Read previews from one account without changing any messages or contacts.",
     }.get(function.__name__, function.__doc__)
     mcp.add_tool(_reader(function), description=description, annotations=server.READ)

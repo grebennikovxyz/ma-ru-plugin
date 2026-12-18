@@ -195,6 +195,7 @@ def report_versions(python):
 
 
 async def check(python, expect):
+    local = set(json.loads((ROOT / "scripts/stdio_only.json").read_bytes()))
     catalogs = {}
     versions = {}
     for action in ("serve", "serve-read"):
@@ -214,6 +215,8 @@ async def check(python, expect):
             raise RuntimeError(f"{action} tool sets differ: {sorted(auto ^ legacy)}")
         if ("send_email" in auto) != (action == "serve"):
             raise RuntimeError(f"wrong mail access scope for {action}")
+        if (auto & local) != (local if action == "serve" else set()):
+            raise RuntimeError(f"wrong local tool scope for {action}")
         versions[action] = expected
         catalogs[action] = auto
 
@@ -245,9 +248,9 @@ async def check(python, expect):
                 tools = await check_client(
                     "http", transport, mode, expected if mode == "auto" else LEGACY
                 )
-                if tools != catalogs["serve"]:
+                if tools != catalogs["serve"] - local:
                     raise RuntimeError(
-                        "HTTP tool set differs from the full stdio server"
+                        "HTTP must expose the shared tools and exclude local-only tools"
                     )
             versions["http"] = expected
 

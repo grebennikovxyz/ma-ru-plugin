@@ -25,7 +25,7 @@ class CalendarTarget(BaseModel):
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: Short
-    runner: Literal["n8n", "openclaw"]
+    runner: Literal["n8n", "openclaw", "watch"]
     interval_minutes: Annotated[int, Field(ge=1, le=525600)]
     folder: Short
     phrases: Annotated[list[Short], Field(max_length=40)]
@@ -38,6 +38,10 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def validate_scope(self):
+        if self.runner == "watch" and self.calendar:
+            raise ValueError(
+                "Дежурный автоматически выполняет только выгрузку на Диск."
+            )
         if self.sender:
             address(self.sender)
         if not all(v.strip() for v in [self.name, self.disk_owner_uid, *self.phrases]):
@@ -163,7 +167,7 @@ def failed_check(account, rule_id):
     with database() as db:
         db.execute(
             """UPDATE routing_rules SET last_checked=unixepoch(),last_error=?
-               WHERE email=? AND id=? AND active=1""",
+               WHERE email=? AND id=? AND active=1 AND json_extract(settings,'$.runner')!='watch'""",
             ("Проверка не завершена. Повторите запуск.", account.email, rule_id),
         )
 
@@ -179,13 +183,16 @@ def pause(account, rule_id):
 
 
 @contextmanager
-def _exclusive(account, rule_id, *, activating=False):
+def _exclusive(account, rule_id, *, activating=False, guard=None):
     with database() as db:
         row = _load(db, account.email, rule_id, require_active=not activating)
     with delivery.worker_lock(rule_id, "routing") as acquired:
         if not acquired:
             raise Problem("Обработка уже выполняется. Повторите позднее.")
-        yield Settings.model_validate_json(row["settings"])
+        settings = Settings.model_validate_json(row["settings"])
+        if not activating and settings.runner == "watch" and guard is None:
+            raise Problem("Это правило выполняет только локальный почтовый дежурный.")
+        yield settings
 
 
 def activate(client, account, rule_id):
@@ -218,7 +225,7 @@ def activate(client, account, rule_id):
         "active": True,
         "runner": settings.runner,
         "interval_minutes": settings.interval_minutes,
-        "external_schedule_required": True,
+        "external_schedule_required": settings.runner != "watch",
     }
 
 
@@ -294,8 +301,8 @@ def preview(client, account, settings, limit):
     }
 
 
-def run(client, account, rule_id, limit, receipt, decisions):
-    with _exclusive(account, rule_id) as settings:
+def run(client, account, rule_id, limit, receipt, decisions, *, guard=None):
+    with _exclusive(account, rule_id, guard=guard) as settings:
         feed = "rule:" + rule_id
         choices = {item.uid: item for item in decisions}
         if decisions and (
@@ -308,6 +315,8 @@ def run(client, account, rule_id, limit, receipt, decisions):
         def check():
             with database() as db:
                 _load(db, account.email, rule_id, require_active=True)
+                if guard:
+                    guard(db)
             feeds.require_active(client, account, settings.folder)
             connection_id(account)
 
@@ -391,11 +400,13 @@ def run(client, account, rule_id, limit, receipt, decisions):
         return {**page, "rule_id": rule_id, "items": items}
 
 
-def acknowledge(client, account, rule_id, receipt, saved, skipped):
-    with _exclusive(account, rule_id) as settings:
+def acknowledge(client, account, rule_id, receipt, saved, skipped, *, guard=None):
+    with _exclusive(account, rule_id, guard=guard) as settings:
         feeds.require_active(client, account, settings.folder)
 
         def complete(db, required):
+            if guard:
+                guard(db)
             _load(db, account.email, rule_id, require_active=True)
             rows = db.execute(
                 "SELECT * FROM routing_steps WHERE rule_id=? AND receipt=?",

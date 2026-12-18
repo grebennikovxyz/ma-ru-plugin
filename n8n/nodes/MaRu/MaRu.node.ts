@@ -146,7 +146,7 @@ export async function callGateway(
     {
       protocolVersion,
       capabilities: {},
-      clientInfo: { name: 'n8n-nodes-ma-ru', version: '0.6.0' },
+      clientInfo: { name: 'n8n-nodes-ma-ru', version: '0.7.0' },
     },
     1,
   );

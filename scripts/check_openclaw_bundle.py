@@ -44,6 +44,7 @@ async def verify(kind):
         args = [s.replace(placeholder, str(bundle)) for s in entry["args"]]
         expected = set(json.loads((ROOT / "n8n/nodes/MaRu/catalog.json").read_bytes()))
         expected.add("whats_new")
+        expected.update(json.loads((ROOT / "scripts/stdio_only.json").read_bytes()))
         node = shutil.which(entry["command"])
         assert node
         env = {

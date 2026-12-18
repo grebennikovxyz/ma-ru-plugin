@@ -11,7 +11,7 @@ from itertools import batched
 from mcp.shared.exceptions import McpError
 from pydantic import BaseModel, Field, ValidationError
 
-from . import accounts, folders, mail
+from . import accounts, folders, label_jobs, mail
 from .accounts import Problem, current, database, profiles
 from .transport import mailbox
 
@@ -149,7 +149,9 @@ def _uid_set(data, count):
     return uids if len(set(uids)) == count else []
 
 
-def record_move(email, dest, count, reply, sources=()):
+def record_move(
+    email, dest, count, reply, sources=(), *, local_category=None, access=None
+):
     match = re.search(
         rb"\bCOPYUID (\d{1,10}) ([\d:,]+) ([\d:,]+)\]", reply or b"", re.IGNORECASE
     )
@@ -162,6 +164,12 @@ def record_move(email, dest, count, reply, sources=()):
         return
     refs = {r.uid: r for r in sources if r.account == email}
     with database() as db:
+        if access is not None:
+            # MOVE can outlive a profile or folder permission change. Bind all
+            # local updates to the original connection and permission snapshot.
+            db.execute("BEGIN IMMEDIATE")
+            for folder in {dest, *(r.folder for r in refs.values())}:
+                label_jobs.authorize(db, email, folder, access)
         db.executemany(
             "INSERT OR IGNORE INTO observed_uids VALUES(?,?,?,?,?)",
             [(email, dest, validity, u, time.time()) for u in new],
@@ -172,7 +180,21 @@ def record_move(email, dest, count, reply, sources=()):
                 ref = refs[src]
                 source = mail.tag_identity(ref.folder, ref.validity, src)
                 target = mail.tag_identity(dest, validity, dst)
+                if local_category:
+                    db.execute(
+                        "INSERT OR REPLACE INTO local_categories VALUES(?,?,?)",
+                        (email, target, local_category),
+                    )
+                elif source != target:
+                    db.execute(
+                        "INSERT OR REPLACE INTO local_categories SELECT email,?,category FROM local_categories WHERE email=? AND identity=?",
+                        (target, email, source),
+                    )
                 if source != target:
+                    db.execute(
+                        "DELETE FROM local_categories WHERE email=? AND identity=?",
+                        (email, source),
+                    )
                     old_ref = ref.model_dump_json()
                     new_ref = mail.Ref(
                         account=email, folder=dest, validity=validity, uid=dst
@@ -199,6 +221,7 @@ def record_move(email, dest, count, reply, sources=()):
                         "DELETE FROM local_tags WHERE email=? AND identity=?",
                         (email, source),
                     )
+            return len(refs)
 
 
 async def confirm_snapshot(ctx, email, dest, snapshot):
@@ -253,7 +276,14 @@ async def confirm_snapshot(ctx, email, dest, snapshot):
     return digest_id
 
 
-async def move(refs, folder, role, ctx, connect):
+async def move(refs, folder, role, ctx, connect, *, local_category=None):
+    if local_category is not None and (
+        not local_category.strip()
+        or not local_category.isprintable()
+        or len(local_category) > 100
+    ):
+        raise Problem("Укажите непустую локальную категорию до 100 символов.")
+    categorized = 0
     if bool(folder) == bool(role):
         raise Problem("Укажите имя папки или её роль.")
     acc = current(refs[0].account, "organize")
@@ -283,11 +313,50 @@ async def move(refs, folder, role, ctx, connect):
             if dest != subset[0].folder:
                 check = move_guard(client, acc.email, access, subset[0].folder, dest)
                 reply = move_uids(client, uids, dest, before_delete=check)
-                record_move(acc.email, dest, len(uids), reply, subset)
+                try:
+                    check()
+                    mapped = record_move(
+                        acc.email,
+                        dest,
+                        len(uids),
+                        reply,
+                        subset,
+                        local_category=local_category,
+                        access=access,
+                    )
+                except Problem as exc:
+                    raise Problem(
+                        "Сервер уже выполнил перемещение. "
+                        "Локальные данные не обновлены из-за изменения прав доступа."
+                    ) from exc
+                categorized += mapped or 0
+            elif local_category:
+                folders.allow(acc.email, dest, client)
+                with database() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    label_jobs.authorize(db, acc.email, dest, access)
+                    db.executemany(
+                        "INSERT OR REPLACE INTO local_categories VALUES(?,?,?)",
+                        [
+                            (
+                                acc.email,
+                                mail.tag_identity(dest, ref.validity, ref.uid),
+                                local_category,
+                            )
+                            for ref in subset
+                        ],
+                    )
+                categorized += len(subset)
             moved.extend(r.model_dump() for r in subset)
     result = {"destination": dest, "uids": [r["uid"] for r in moved], "messages": moved}
     if digest_id:
         result["digest_id"] = digest_id
+    if local_category:
+        result.update(local_category=local_category, categorized=categorized)
+        if categorized != len(moved):
+            result["warning"] = (
+                "Сервер не подтвердил новые UID всех писем. Для них локальная категория не установлена."
+            )
     return result
 
 

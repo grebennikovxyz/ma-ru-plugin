@@ -1,6 +1,6 @@
 {
   "name": "ma-ru",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Ma-Ru for Mail.ru and IMAP. Search, labels, drafts and owner-approved sending.",
   "mcpServers": {
     "ma-ru": {

@@ -26,10 +26,27 @@ def ensure_schema(db):
             rule_id TEXT REFERENCES routing_rules(id) ON DELETE CASCADE,
             receipt TEXT, uid INTEGER, state TEXT NOT NULL, decision TEXT, request_id TEXT,
             PRIMARY KEY(rule_id,receipt,uid));
+        CREATE TABLE IF NOT EXISTS watch_rules(
+            email TEXT REFERENCES accounts(email) ON DELETE CASCADE,
+            folder TEXT NOT NULL, revision TEXT NOT NULL, settings TEXT NOT NULL,
+            checked INTEGER, error TEXT, PRIMARY KEY(email,folder));
+        CREATE TABLE IF NOT EXISTS watch_events(
+            id TEXT PRIMARY KEY, email TEXT REFERENCES accounts(email) ON DELETE CASCADE,
+            folder TEXT NOT NULL, revision TEXT NOT NULL, settings TEXT NOT NULL,
+            validity INTEGER NOT NULL, uids TEXT NOT NULL, created INTEGER NOT NULL,
+            due INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending', started INTEGER,
+            result TEXT);
+        CREATE INDEX IF NOT EXISTS watch_due ON watch_events(state,due);
+        CREATE TABLE IF NOT EXISTS watch_state(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS watch_budget(
+            email TEXT PRIMARY KEY REFERENCES accounts(email) ON DELETE CASCADE,
+            day TEXT NOT NULL, launches INTEGER NOT NULL);
     """)
 
 
 def public_feed(account, name):
+    if name == "ma-ru-watch:" + str(account.revision):
+        raise Problem("Позиция принадлежит почтовому дежурному.")
     if name.startswith("rule:"):
         with database() as db:
             if db.execute(
@@ -118,9 +135,13 @@ def _batch(db, key, receipt):
     ).fetchone()
 
 
+class FolderReplaced(Problem):
+    """A new UIDVALIDITY invalidates all saved UIDs for the folder."""
+
+
 def _check_validity(validity, current):
     if validity != current:
-        raise Problem(
+        raise FolderReplaced(
             "UIDVALIDITY папки изменился. Начните новое расписание с другим именем и проверьте период вручную."
         )
 
